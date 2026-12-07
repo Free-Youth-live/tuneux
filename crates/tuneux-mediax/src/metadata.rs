@@ -136,6 +136,13 @@ pub struct CoverImage {
     pub mime: String,
 }
 
+/// 同文件分轨切换时取出可继续沿用的旧封面；跨文件切换返回 None。
+pub fn preserved_cover(same_file: bool, metadata: Option<&TrackMetadata>) -> Option<CoverImage> {
+    same_file
+        .then(|| metadata.and_then(|md| md.cover.clone()))
+        .flatten()
+}
+
 impl TrackMetadata {
     /// 从音频文件提取完整元数据。
     ///
@@ -212,8 +219,8 @@ impl TrackMetadata {
     fn folder_cover(audio_path: &Path) -> Option<CoverImage> {
         const STEMS: [&str; 4] = ["cover", "folder", "front", "album"];
         const EXTS: [&str; 3] = ["jpg", "jpeg", "png"];
-        /// 文件夹封面超过此字节数不读。
-        const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
+        /// 与封面解码器的输入上限一致；超过后不再读入一份必然无法解码的数据。
+        const MAX_COVER_BYTES: u64 = 1_200_000;
 
         let dir = audio_path.parent()?;
         let entries = std::fs::read_dir(dir).ok()?;
@@ -294,12 +301,21 @@ impl TrackMetadata {
         }
     }
 
-    /// 位深格式化（如 "16 bit"），未知返回 "未知"。
-    /// 有损格式（MP3/AAC）位深为 None，显示"有损"更准确。
+    /// 位深格式化（如 "16 bit"）。只有已确认的有损编码才显示"有损"，
+    /// 无损编码或编码未知但位深缺失时如实显示"未知"。
     pub fn bits_label(&self) -> String {
         match self.bits_per_sample {
             Some(b) => format!("{b} bit"),
-            None => "有损".to_string(),
+            None if self.codec.as_deref().is_some_and(|codec| {
+                matches!(
+                    codec.to_ascii_lowercase().as_str(),
+                    "mp3" | "aac" | "vorbis" | "opus"
+                )
+            }) =>
+            {
+                "有损".to_string()
+            }
+            None => "未知".to_string(),
         }
     }
 
@@ -455,6 +471,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserved_cover_only_carries_within_same_file() {
+        let mut metadata = TrackMetadata::default();
+        metadata.cover = Some(CoverImage {
+            bytes: vec![1, 2, 3],
+            mime: "image/png".to_string(),
+        });
+        let carried = preserved_cover(true, Some(&metadata)).expect("同文件应保留封面");
+        assert_eq!(carried.bytes, [1, 2, 3]);
+        assert!(preserved_cover(false, Some(&metadata)).is_none());
+        assert!(preserved_cover(true, None).is_none());
+    }
+
+    #[test]
     fn format_sample_rate() {
         let mut md = TrackMetadata::default();
         md.sample_rate = Some(44100);
@@ -495,6 +524,10 @@ mod tests {
         md.bits_per_sample = Some(16);
         assert_eq!(md.bits_label(), "16 bit");
         md.bits_per_sample = None;
+        assert_eq!(md.bits_label(), "未知", "编码未知不能冒充有损");
+        md.codec = Some("FLAC".into());
+        assert_eq!(md.bits_label(), "未知", "无损编码缺位深应报未知");
+        md.codec = Some("MP3".into());
         assert_eq!(md.bits_label(), "有损");
 
         md.channels = Some(1);
@@ -609,11 +642,11 @@ mod tests {
             md.tech_line_with_engine(Some("dts"), Some(96_000), Some(32), "未知格式"),
             "FLAC · 900 kbps · 44.1 kHz · 16 bit"
         );
-        // 双缺：维持原降级文案（有损 = 位深未知语义）
+        // 双缺：编码与位深都未知，不能把未知编码断定为有损。
         let md = TrackMetadata::default();
         assert_eq!(
             md.tech_line_with_engine(None, None, None, "未知格式"),
-            "未知格式 · 未知 · 未知 · 有损"
+            "未知格式 · 未知 · 未知 · 未知"
         );
     }
 

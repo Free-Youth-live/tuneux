@@ -96,7 +96,7 @@ pub(super) fn accumulate_spectrum(
 /// consumer 被 drop 后 ringbuf 永远满，若无上限则无限 sleep，解码线程永远
 /// 回不到循环顶部去处理 NewProducer 命令，整个管线死锁。上限放弃剩余数据
 /// 后解码线程回到循环顶部，能处理换 producer 命令恢复正常。
-pub(super) fn push_all(producer: &mut HeapProd<f32>, samples: &[f32], channels: usize) {
+pub(super) fn push_all(producer: &mut HeapProd<f32>, samples: &[f32], channels: usize) -> usize {
     let mut pushed = 0;
     let mut retries = 0u32;
     const MAX_RETRIES: u32 = 100; // 100 × 2ms = 最长等 200ms（流重建/瞬态窗口足够；过长会卡顿）
@@ -115,7 +115,7 @@ pub(super) fn push_all(producer: &mut HeapProd<f32>, samples: &[f32], channels: 
             retries += 1;
             if retries > MAX_RETRIES {
                 // 放弃剩余数据（流重建窗口期/暂停超时 consumer 不可用）
-                return;
+                return samples.len() - pushed;
             }
             std::thread::sleep(Duration::from_millis(2));
         } else {
@@ -123,6 +123,7 @@ pub(super) fn push_all(producer: &mut HeapProd<f32>, samples: &[f32], channels: 
             retries = 0;
         }
     }
+    0
 }
 
 /// 通道数适配：文件通道 ≠ 设备通道时的简单转换。
@@ -358,7 +359,7 @@ mod tests {
         let (mut producer, _consumer) = ring.split();
         // 5 个 stereo 样本：2 帧 + 1 个孤立样本（半帧尾部）
         let input = [0.1f32, 0.2, 0.3, 0.4, 0.5];
-        push_all(&mut producer, &input, 2);
+        let _ = push_all(&mut producer, &input, 2);
         assert_eq!(
             producer.occupied_len(),
             4,
@@ -384,7 +385,7 @@ mod tests {
         // 现在 push 64 样本（32 帧）：会一直 retry → MAX_RETRIES=100 → 放弃
         let input = vec![1.0f32; 64];
         let start = std::time::Instant::now();
-        push_all(&mut producer, &input, 2);
+        let _ = push_all(&mut producer, &input, 2);
         let elapsed = start.elapsed();
         // 验证：调用在 < 1.5s 返回 —— 重试上限生效（100 × 2ms = 200ms）
         assert!(

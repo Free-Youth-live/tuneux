@@ -16,7 +16,7 @@
 
 [package]
 name = "tuneux-max"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 license = "MulanPSL-2.0"
 authors = ["不羁的青春（FreeYouth）"]
@@ -37,8 +37,6 @@ tuneux-commonx = { path = "../tuneux-commonx", features = ["media-key"] }
 crossbeam-channel.workspace = true
 # 封面解码（jpeg/png，与双 TUI 同源同版本）
 image.workspace = true
-# 原生文件对话框（打开文件/打开目录；方案落地，deny 三查已过）
-rfd.workspace = true
 # 插件宿主（皮肤供色 + EQ/压缩器链路，与 fx 同协议同验签）
 tuneux-pinx = { path = "../tuneux-pinx" }
 # 配置持久化
@@ -46,6 +44,10 @@ serde.workspace = true
 toml.workspace = true
 # 主目录兜底（首次启动无 last_dir 时的浏览器起点）
 dirs.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+# 将应用图标嵌入 PE 资源（资源管理器 / 快捷方式图标）
+embed-resource = "3.0.12"
 
 [lints]
 workspace = true

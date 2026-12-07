@@ -57,16 +57,21 @@ pub struct Skin {
     pub bar_style: BarStyle,
     /// 频谱实心色块模式（皮肤键 `block_spectrum`，单色皮肤启用）。
     pub block_spectrum: bool,
+    /// 单色封面（皮肤键 `monochrome`）。
+    pub monochrome: bool,
+    /// 反射屏封面（皮肤键 `dim_screen`）。
+    pub dim_screen: bool,
+    /// 播放态语义色（暂不接皮肤键；恒回落绿色）。
+    pub playing: Option<Color32>,
 }
 
+/// 内置藏青的显示名，与 fx 配置口径一致。
+pub const NAVY_NAME: &str = "藏青";
+
 impl Skin {
-    /// 解析皮肤插件注册的调色板文本（`key=value` 行）。
-    ///
-    /// 未知键忽略；`bar_style` 经风格名解析（非法回落 Matrix）、
-    /// `block_spectrum` 按布尔解析；一个可识别键都没有时返回 `None`。
-    pub fn parse(text: &str, fallback_name: &str) -> Option<Self> {
-        let mut skin = Skin {
-            name: fallback_name.to_string(),
+    fn named(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
             bg: None,
             fg: None,
             border: None,
@@ -86,7 +91,34 @@ impl Skin {
             grid: None,
             bar_style: BarStyle::default(),
             block_spectrum: false,
-        };
+            monochrome: false,
+            dim_screen: false,
+            playing: None,
+        }
+    }
+
+    /// 内置藏青：与 fx 的无插件回退配色一致。
+    pub fn navy() -> Self {
+        Self {
+            name: NAVY_NAME.to_string(),
+            bg: Some(Color32::from_rgb(16, 22, 58)),
+            fg: Some(Color32::from_rgb(170, 170, 170)),
+            border: Some(Color32::from_rgb(0, 170, 170)),
+            menu_bg: Some(Color32::from_rgb(170, 170, 170)),
+            menu_fg: Some(Color32::BLACK),
+            key: Some(Color32::from_rgb(255, 255, 85)),
+            passthrough: Some(Color32::WHITE),
+            dim: Some(Color32::from_rgb(85, 85, 85)),
+            ..Self::named(NAVY_NAME)
+        }
+    }
+
+    /// 解析皮肤插件注册的调色板文本（`key=value` 行）。
+    ///
+    /// 未知键忽略；`bar_style` 经风格名解析（非法回落 Matrix）、
+    /// `block_spectrum` 按布尔解析；一个可识别键都没有时返回 `None`。
+    pub fn parse(text: &str, fallback_name: &str) -> Option<Self> {
+        let mut skin = Self::named(fallback_name);
         let mut any = false;
         for line in text.lines() {
             let line = line.trim();
@@ -158,6 +190,14 @@ impl Skin {
                     skin.block_spectrum = parse_bool(value);
                     any = true;
                 }
+                "monochrome" => {
+                    skin.monochrome = parse_bool(value);
+                    any = true;
+                }
+                "dim_screen" => {
+                    skin.dim_screen = parse_bool(value);
+                    any = true;
+                }
                 "level_low" => {
                     skin.level_low = parsed;
                     any = true;
@@ -188,31 +228,45 @@ impl Skin {
         any.then_some(skin)
     }
 
-    /// 由皮肤推导取色令牌。
+    /// 由皮肤推导取色令牌（显式缺省基底，供纯函数测试与封面映射使用）。
     pub fn palette(&self) -> Palette {
-        let bg = self.bg.unwrap_or(Color32::BLACK);
-        let fg = self.fg.unwrap_or(Color32::WHITE);
-        let bar = self.bar.unwrap_or(fg);
-        let dim = self
-            .dim
-            .or(self.menu_fg)
-            .unwrap_or(fg.gamma_multiply(0.6_f32));
+        self.palette_with_colors(
+            self.bg.unwrap_or(Color32::BLACK),
+            self.fg.unwrap_or(Color32::WHITE),
+        )
+    }
+
+    /// 以当前视觉系统补齐 `none` 字段，保留皮肤其余配置。
+    pub fn palette_with_base(&self, base: &Visuals) -> Palette {
+        self.palette_with_colors(
+            self.bg.unwrap_or(base.panel_fill),
+            self.fg
+                .unwrap_or(base.widgets.noninteractive.fg_stroke.color),
+        )
+    }
+
+    fn palette_with_colors(&self, bg: Color32, fg: Color32) -> Palette {
+        let dim = self.dim.unwrap_or(Color32::DARK_GRAY);
+        let bar = self.bar.unwrap_or(Color32::LIGHT_GREEN);
         Palette {
             bg,
             fg,
             dim,
             border: self.border.unwrap_or(fg),
+            menu_bg: self.menu_bg.unwrap_or(bg),
+            menu_fg: self.menu_fg.unwrap_or(fg),
+            key: self.key.unwrap_or(dim),
+            passthrough: self.passthrough.unwrap_or(Color32::WHITE),
+            playing: self.playing.unwrap_or(Color32::GREEN),
             bar,
-            peak: self.peak.unwrap_or(fg),
-            level_low: self.level_low.unwrap_or(bar),
-            level_mid: self.level_mid.unwrap_or(fg),
-            level_high: self.level_high.unwrap_or(fg),
-            // 频段三桶色缺省回落柱体色（再缺省正文色），与 fx 同口径。
+            peak: self.peak.unwrap_or(Color32::WHITE),
+            level_low: self.level_low.unwrap_or(Color32::GREEN),
+            level_mid: self.level_mid.unwrap_or(Color32::YELLOW),
+            level_high: self.level_high.unwrap_or(Color32::RED),
             band_low: self.band_low.unwrap_or(bar),
             band_mid: self.band_mid.unwrap_or(bar),
             band_high: self.band_high.unwrap_or(bar),
-            // 基线 / 空位弱色缺省回落次要文字色。
-            grid: self.grid.unwrap_or(dim),
+            grid: self.grid.unwrap_or(Color32::DARK_GRAY),
             bar_style: self.bar_style,
             block_spectrum: self.block_spectrum,
             sel_bg: fg,
@@ -228,10 +282,20 @@ pub struct Palette {
     pub bg: Color32,
     /// 正文/边框主色。
     pub fg: Color32,
-    /// 次要文字。
+    /// 次要文字 / 重采样参数色。
     pub dim: Color32,
     /// 面板边框色。
     pub border: Color32,
+    /// 菜单栏底色。
+    pub menu_bg: Color32,
+    /// 菜单栏文字色。
+    pub menu_fg: Color32,
+    /// 功能键号色。
+    pub key: Color32,
+    /// 直通技术参数色。
+    pub passthrough: Color32,
+    /// 播放态语义色（`播` 绿 / `停` 灰的跨产品口径；暂不接皮肤键）。
+    pub playing: Color32,
     /// 频谱柱体色。
     pub bar: Color32,
     /// 频谱峰值帽色。
@@ -264,11 +328,17 @@ impl Palette {
     /// 从一组 `Visuals` 推导令牌（终端原生主题）。
     pub fn from_visuals(visuals: &Visuals) -> Self {
         let fg = visuals.widgets.noninteractive.fg_stroke.color;
+        let dim = fg.gamma_multiply(0.6_f32);
         Self {
             bg: visuals.panel_fill,
             fg,
-            dim: fg.gamma_multiply(0.6_f32),
+            dim,
             border: fg,
+            menu_bg: visuals.panel_fill,
+            menu_fg: fg,
+            key: dim,
+            passthrough: Color32::WHITE,
+            playing: Color32::GREEN,
             bar: fg,
             peak: fg,
             level_low: fg,
@@ -277,7 +347,7 @@ impl Palette {
             band_low: fg,
             band_mid: fg,
             band_high: fg,
-            grid: fg.gamma_multiply(0.6_f32),
+            grid: dim,
             bar_style: BarStyle::default(),
             block_spectrum: false,
             sel_bg: fg,
@@ -288,7 +358,7 @@ impl Palette {
     /// 当前上下文的取色令牌（皮肤优先，其次终端原生）。
     pub fn current(ctx: &egui::Context) -> Self {
         match active_skin() {
-            Some(skin) => skin.palette(),
+            Some(skin) => skin.palette_with_base(&ctx.style().visuals),
             None => Self::from_visuals(&ctx.style().visuals),
         }
     }
@@ -322,76 +392,98 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(ThemePreference::System);
 }
 
-/// 应用皮肤：两槽位写入同一套显式配色，并登记为当前皮肤。
+/// 应用皮肤：显式底色固定配色；`bg=none` 跟随系统深浅色并保留其余皮肤配置。
 pub fn apply_skin(ctx: &egui::Context, skin: &Skin) {
-    // 「终端原生」皮肤插件只写 none（跟随终端默认）：不铺显式底色，
-    // 回落到跟随系统深浅色的终端原生视觉，而不是黑色。
-    if skin.bg.is_none() && skin.fg.is_none() {
-        apply(ctx);
-        return;
-    }
     if let Ok(mut guard) = SKIN.lock() {
         *guard = Some(skin.clone());
     }
-    let visuals = skin_visuals(skin);
-    ctx.set_visuals_of(Theme::Dark, visuals.clone());
-    ctx.set_visuals_of(Theme::Light, visuals);
-    ctx.set_theme(ThemePreference::Dark);
+    if skin.bg.is_some() {
+        let visuals = skin_visuals(skin);
+        ctx.set_visuals_of(Theme::Dark, visuals.clone());
+        ctx.set_visuals_of(Theme::Light, visuals);
+        ctx.set_theme(ThemePreference::Dark);
+    } else {
+        let dark = skin_visuals_with_base(skin, terminal_visuals(Theme::Dark));
+        let light = skin_visuals_with_base(skin, terminal_visuals(Theme::Light));
+        ctx.set_visuals_of(Theme::Dark, dark);
+        ctx.set_visuals_of(Theme::Light, light);
+        ctx.set_theme(ThemePreference::System);
+    }
 }
 
-/// 由皮肤构造 `Visuals`（纯函数，可单测）。
+/// 由皮肤构造 `Visuals`（显式底色使用对应深 / 浅基底）。
 pub fn skin_visuals(skin: &Skin) -> Visuals {
     let bg = skin.bg.unwrap_or(Color32::BLACK);
-    let light = luminance(bg) > 0.5;
-    let mut visuals = if light {
+    let base = if luminance(bg) > 0.5 {
         Visuals::light()
     } else {
         Visuals::dark()
     };
-    let fg = skin
-        .fg
-        .unwrap_or(visuals.widgets.noninteractive.fg_stroke.color);
-    visuals.panel_fill = bg;
-    visuals.window_fill = skin.menu_bg.unwrap_or(bg);
-    visuals.extreme_bg_color = shade(bg, if light { -18 } else { 18 });
-    visuals.faint_bg_color = skin.dim.unwrap_or(fg.gamma_multiply(0.12_f32));
-    visuals.override_text_color = Some(fg);
-    visuals.widgets.noninteractive.fg_stroke.color = fg;
-    visuals.widgets.inactive.fg_stroke.color = fg;
-    visuals.widgets.hovered.fg_stroke.color = fg;
-    visuals.widgets.active.fg_stroke.color = fg;
-    if let Some(border) = skin.border {
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, border);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, border);
-    }
-    visuals.selection.bg_fill = fg;
-    visuals.selection.stroke = Stroke::new(1.0_f32, bg);
-    if let Some(link) = skin.bar.or(skin.key) {
-        visuals.hyperlink_color = link;
-    }
+    skin_visuals_with_base(skin, base)
+}
+
+/// 在指定基底上叠加皮肤；`none` 字段继承基底，不丢弃其它皮肤键。
+pub fn skin_visuals_with_base(skin: &Skin, base: Visuals) -> Visuals {
+    let palette = skin.palette_with_base(&base);
+    let light = luminance(palette.bg) > 0.5;
+    let mut visuals = base;
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.bg;
+    visuals.extreme_bg_color = shade(palette.bg, if light { -18 } else { 18 });
+    visuals.faint_bg_color = palette.dim.gamma_multiply(0.12_f32);
+    visuals.override_text_color = Some(palette.fg);
+    visuals.widgets.noninteractive.bg_fill = palette.bg;
+    visuals.widgets.noninteractive.fg_stroke.color = palette.fg;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.inactive.bg_fill = palette.bg;
+    visuals.widgets.inactive.fg_stroke.color = palette.fg;
+    visuals.widgets.hovered.fg_stroke.color = palette.fg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.widgets.active.fg_stroke.color = palette.fg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    visuals.selection.bg_fill = palette.fg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.bg);
+    visuals.hyperlink_color = palette.bar;
     visuals
 }
 
 /// 解析布尔键值（皮肤文本口径：true/1/yes/on 为真，其余为假）。
 fn parse_bool(value: &str) -> bool {
-    matches!(value.trim(), "true" | "1" | "yes" | "on")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
 }
 
-/// 解析颜色值：`none` → `None`；`#rrggbb` → RGB；其余 `None`。
+/// 解析颜色值：`none` → `None`；`#rrggbb` / 具名色 → RGB；其余 `None`。
 fn parse_color(value: &str) -> Option<Color32> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("none") {
         return None;
     }
-    let hex = value.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.is_ascii() {
-        return None;
+    if let Some(hex) = value.strip_prefix('#') {
+        if hex.len() != 6 || !hex.is_ascii() {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(Color32::from_rgb(r, g, b));
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some(Color32::from_rgb(r, g, b))
+    let rgb = match value {
+        "white" => (255, 255, 255),
+        "black" => (0, 0, 0),
+        "gray" | "grey" => (170, 170, 170),
+        "darkgray" | "dark_gray" => (85, 85, 85),
+        "red" => (170, 0, 0),
+        "green" => (0, 170, 0),
+        "blue" => (0, 0, 170),
+        "yellow" => (255, 255, 85),
+        "cyan" => (0, 170, 170),
+        "magenta" => (170, 0, 170),
+        _ => return None,
+    };
+    Some(Color32::from_rgb(rgb.0, rgb.1, rgb.2))
 }
 
 /// 颜色亮度（0.0–1.0，用于判定深/浅底）。
@@ -403,6 +495,44 @@ fn luminance(color: Color32) -> f32 {
 fn shade(color: Color32, delta: i32) -> Color32 {
     let adjust = |value: u8| (value as i32 + delta).clamp(0, 255) as u8;
     Color32::from_rgb(adjust(color.r()), adjust(color.g()), adjust(color.b()))
+}
+
+/// 按 fx 同一公式映射封面像素：单色明暗或反射屏低饱和映射，保留原 alpha。
+pub fn cover_pixel(skin: &Skin, r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let palette = skin.palette();
+    let luminance = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+    let (red, green, blue) = if skin.monochrome {
+        if a <= 128 {
+            (palette.bg.r(), palette.bg.g(), palette.bg.b())
+        } else {
+            let (dr, dg, db) = (palette.fg.r(), palette.fg.g(), palette.fg.b());
+            let (lr, lg, lb) = (palette.bg.r(), palette.bg.g(), palette.bg.b());
+            (
+                (dr as f32 + (lr as f32 - dr as f32) * luminance).round() as u8,
+                (dg as f32 + (lg as f32 - dg as f32) * luminance).round() as u8,
+                (db as f32 + (lb as f32 - db as f32) * luminance).round() as u8,
+            )
+        }
+    } else if a <= 128 {
+        if skin.dim_screen {
+            (palette.bg.r(), palette.bg.g(), palette.bg.b())
+        } else {
+            (0, 0, 0)
+        }
+    } else if skin.dim_screen {
+        let shade = 0.22 + 0.68 * luminance;
+        let lifted = |value: u8, dark: u8, light: u8| {
+            (dark as f32
+                + f32::from(light - dark) * shade
+                + (value as f32 / 255.0 - luminance) * 0.5)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (lifted(r, 45, 202), lifted(g, 45, 202), lifted(b, 43, 190))
+    } else {
+        (r, g, b)
+    };
+    Color32::from_rgba_unmultiplied(red, green, blue, a)
 }
 
 #[cfg(test)]
@@ -461,12 +591,12 @@ mod tests {
         assert_eq!(palette.band_low, Color32::from_rgb(0x00, 0xaa, 0x00));
         assert_eq!(palette.band_mid, palette.bar, "缺省桶回落柱体色");
         assert_eq!(palette.band_high, Color32::from_rgb(0xff, 0xff, 0x55));
-        // 无 bar_fg 时再回落正文色。
+        // 无 bar_fg 时与 fx 一样回落内置亮绿，再由此决定缺省频段色。
         let bare = Skin::parse("name=x\nfg=#112233", "x").expect("应解析成功");
         let palette = bare.palette();
-        assert_eq!(palette.band_low, palette.fg);
-        assert_eq!(palette.band_mid, palette.fg);
-        assert_eq!(palette.band_high, palette.fg);
+        assert_eq!(palette.band_low, Color32::LIGHT_GREEN);
+        assert_eq!(palette.band_mid, Color32::LIGHT_GREEN);
+        assert_eq!(palette.band_high, Color32::LIGHT_GREEN);
     }
 
     #[test]
@@ -527,5 +657,72 @@ mod tests {
             Some(Color32::from_rgb(200, 210, 220))
         );
         assert_eq!(visuals.selection.bg_fill, Color32::from_rgb(200, 210, 220));
+    }
+
+    #[test]
+    fn none_colors_preserve_other_skin_keys_and_named_colors() {
+        let skin = Skin::parse(
+            "name=经典青\nbg=none\nfg=none\nborder=cyan\nbar_fg=#55ff55\nmonochrome=TRUE",
+            "x",
+        )
+        .expect("应解析成功");
+        assert_eq!(skin.border, Some(Color32::from_rgb(0, 170, 170)));
+        assert!(skin.monochrome);
+        let base = terminal_visuals(Theme::Light);
+        let palette = skin.palette_with_base(&base);
+        assert_eq!(palette.bg, base.panel_fill);
+        assert_eq!(palette.fg, base.widgets.noninteractive.fg_stroke.color);
+        assert_eq!(palette.bar, Color32::from_rgb(0x55, 0xff, 0x55));
+        let visuals = skin_visuals_with_base(&skin, base);
+        assert_eq!(
+            visuals.widgets.noninteractive.bg_stroke.color,
+            Color32::from_rgb(0, 170, 170)
+        );
+    }
+
+    #[test]
+    fn navy_matches_fx_fallback_palette() {
+        let palette = Skin::navy().palette();
+        assert_eq!(palette.bg, Color32::from_rgb(16, 22, 58));
+        assert_eq!(palette.menu_fg, Color32::BLACK);
+        assert_eq!(palette.key, Color32::from_rgb(255, 255, 85));
+        assert_eq!(palette.bar, Color32::LIGHT_GREEN);
+        assert_eq!(palette.peak, Color32::WHITE);
+        assert_eq!(palette.level_low, Color32::GREEN);
+        assert_eq!(palette.level_mid, Color32::YELLOW);
+        assert_eq!(palette.level_high, Color32::RED);
+        let visuals = skin_visuals(&Skin::navy());
+        assert_eq!(visuals.window_fill, palette.bg, "中央面板不能用菜单灰底");
+        assert_eq!(
+            visuals.widgets.inactive.bg_fill, palette.bg,
+            "拖放区不能用默认灰底"
+        );
+    }
+
+    #[test]
+    fn monochrome_cover_matches_fx_formula() {
+        let skin = Skin::parse("name=黑白\nbg=#ffffff\nfg=#000000\nmonochrome=true", "黑白")
+            .expect("应解析成功");
+        assert_eq!(cover_pixel(&skin, 0, 0, 0, 255), Color32::BLACK);
+        assert_eq!(cover_pixel(&skin, 255, 255, 255, 255), Color32::WHITE);
+        let gray = Color32::from_rgb(128, 128, 128);
+        assert_eq!(cover_pixel(&skin, 128, 128, 128, 255), gray);
+        assert_eq!(
+            cover_pixel(&skin, 0, 0, 0, 0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 0)
+        );
+    }
+
+    #[test]
+    fn dim_screen_cover_matches_fx_formula() {
+        let skin = Skin::parse("name=暗彩\ndim_screen=true", "暗彩").expect("应解析成功");
+        assert_eq!(
+            cover_pixel(&skin, 0, 0, 0, 255),
+            Color32::from_rgb(80, 80, 75)
+        );
+        assert_eq!(
+            cover_pixel(&skin, 255, 255, 255, 255),
+            Color32::from_rgb(186, 186, 175)
+        );
     }
 }

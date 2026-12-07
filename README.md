@@ -8,7 +8,7 @@
 ## 特性
 
 - 支持 MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / Opus / WavPack 等格式（核心格式全部纯 Rust 解码，无需系统编解码器）
-- **FFmpeg 扩展格式**（发布包随附 FFmpeg 组件；未随附平台或精简包则检测系统安装）：APE / WMA / FLV / TAK / AC3 / DTS / DSD（DSF/DFF）等格式自动解码；无组件则跳过
+- **FFmpeg 扩展格式**（正式发行包随附 FFmpeg 组件；自行制作的精简包可检测系统安装）：APE / WMA / FLV / TAK / AC3 / DTS / DSD（DSF/DFF）等格式自动解码；无组件则跳过
 - **无缝播放**：同格式曲目间无间隙衔接（Gapless，下一曲预载）
 - **设备热切换**：播放中拔插耳机 / 切换输出设备自动重连，无需重启程序
 - **系统媒体键**：Linux 经 MPRIS（桌面媒体键自动路由）；Windows 用低层键盘钩子捕获媒体键——终端在后台也能控制；macOS 因需 app bundle 暂不支持；可用 `media_keys_enabled = false` 关闭
@@ -17,11 +17,12 @@
 - **配色主题（tuneux 基础版）**：8 套内置配色——`terminal` 终端原生（默认）/ `phosphor` 磷光绿 / `classic` 经典青 / `deepblue` 深蓝 / `navy` 藏青 / `blackwhite` 黑白 / `graywhite` 灰白 / `dimcolor` 暗彩；`t` 键运行中循环切换，即时生效并写回配置（退出 / 定时保存持久化），未知配置值回落终端原生
 - **插件化（tuneux-fx）**：WASM 插件系统——均衡器 / 压缩器 DSP 插件（e 键均衡器面板、动态多槽位叠加）与皮肤插件（界面配色只来自皮肤：随包「磷光绿」「经典青」「深蓝」「终端原生」「黑白」「灰白」「暗彩」7 款第一方皮肤，均官方验签；默认使用「终端原生」，缺件时回落内置「藏青」，可在设置中改选）。插件开发见仓库根《插件开发指南.txt》，host ABI v1（含 v2 增补）
 - **菜单栏与命令模式（tuneux-fx）**：数字 1-8 菜单栏；`:` 命令模式（m3u、书签、歌词偏移等）
-- **图形界面（tuneux-max）**：0.6.2 重制的 egui 图形界面，布局对齐 tuneux-fx——菜单栏、顶部三栏条（曲目 / 三桶频段 / 电平）、浏览器 / 封面 + 播放列表 + 歌词、频谱面板；音频内核与 tuneux / tuneux-fx 完全同源（无损解码、Gapless 无缝切曲、断点续播、CUE 分轨、ReplayGain、介质风格 DSP）；默认使用「终端原生」皮肤，支持第一方签名皮肤、均衡器 / 压缩器 / 可视化插件、命令模式、自定义键位、系统媒体键、递归搜索与播放列表过滤；浏览器支持鼠标和键盘选择及返回上一级。0.6.2 仅提供 max 源码，不发布 max 二进制发行包
+- **图形界面（tuneux-max）**：0.6.2 重制的 egui 图形界面，布局对齐 tuneux-fx——菜单栏、顶部三栏条（曲目 / 三桶频段 / 电平）、浏览器 / 封面 + 播放列表 + 歌词、频谱面板；音频内核与 tuneux / tuneux-fx 完全同源（无损解码、Gapless 无缝切曲、断点续播、CUE 分轨、ReplayGain、介质风格 DSP）；默认使用「终端原生」皮肤，皮肤清单与 fx 一致（7 款第一方签名皮肤 + 内置藏青），支持单色 / 反射屏封面、实心频谱、均衡器 / 压缩器 / 可视化插件、命令模式、自定义键位、系统媒体键、递归搜索与播放列表过滤；浏览器支持鼠标和键盘选择及返回上一级。0.7.0 起恢复 max 应用包；0.6.2 为仅源码的历史例外
 - **CUE 分轨**：整轨 + 同名 `.cue` 自动分轨播放
+- **M3U / M3U8 播放列表**：三端均可导入；双击替换、`a` 追加并按轨去重，支持相对路径与 CUE 展开。fx 可通过菜单或命令导出，max 可用 `save-m3u` 导出，基础版可用 `Ctrl+S` 导出、`Ctrl+O` 载入
 - **歌词**：优先同目录 `.lrc`，无则读取歌曲内嵌歌词标签
 - 直接运行 `tuneux` 进入交互式 TUI，无子命令
-- TUI 内置文件浏览器：浏览目录、播放文件、加入播放列表；`/` 递归搜索子目录
+- TUI 内置文件浏览器：显示全部普通文件，不再按扩展名过滤；浏览目录、播放文件、加入播放列表；`/` 递归搜索子目录，实际能否播放由解码结果决定
 - 播放控制：单曲循环、列表循环、随机、音量、5 秒快进快退、断点续播
 - 播放列表：加入目录后按"专辑-曲序"自动排序展示与播放
 - 专辑封面：`c` 键三态（关 → 单封面 → 封面网格 → 关），封面网格按专辑分组浏览
@@ -34,7 +35,7 @@
 
 ## 支持的音频格式
 
-tuneux 的解码采用「纯 Rust 为主 + FFmpeg 进程外补位」的双层架构：MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / Opus / WavPack 等核心格式由纯 Rust 解码（自研 WAV / FLAC / WavPack / CD-DA 后端 + [symphonia](https://github.com/pdeljanov/Symphonia) + Opus）进程内解码，**无需任何系统编解码器**；APE / WMA / DSD 等格式由随包的 FFmpeg 组件进程外解码（未随附组件的平台或精简包则检测系统 ffmpeg，缺失自动跳过）。核心格式如下：
+tuneux 的解码采用「纯 Rust 为主 + FFmpeg 进程外补位」的双层架构：MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / Opus / WavPack 等核心格式由纯 Rust 解码（自研 WAV / FLAC / WavPack / CD-DA 后端 + [symphonia](https://github.com/pdeljanov/Symphonia) + Opus）进程内解码，**无需任何系统编解码器**；APE / WMA / DSD 等格式由随包的 FFmpeg 组件进程外解码（自行制作的精简包可检测系统 ffmpeg，缺失自动跳过）。核心格式如下：
 
 | 格式        | 扩展名            | 编码类型                   | 码率范围                   | 采样率                                                    | 位深                     | 是否无损 |
 | --------- | -------------- | ---------------------- | ---------------------- | ------------------------------------------------------ | ---------------------- | ---- |
@@ -80,11 +81,11 @@ tuneux 在**符合 FFmpeg 开源协议**的前提下使用 FFmpeg：
   （LGPL-2.1-or-later；不启用 GPL / nonfree 部件）；
 - **义务随包履行**：许可文本、版本与哈希登记、源码指引均随包
   （见包内 `ffmpeg/` 目录与 THIRD-PARTY-LICENSES.txt）；
-- **两种获取途径**：发布包随附的组件优先；未随附的版本或精简包则检测
-  系统已安装的 `ffmpeg` 自动调用——找不到就跳过（打开这类文件时会
-  提示），**不需要任何配置**。
+- **两种获取途径**：六个平台的正式发行包均随附组件；自行制作的精简包
+  或自行构建版本可检测系统已安装的 `ffmpeg` 自动调用——找不到就跳过
+  （打开这类文件时会提示），**不需要任何配置**。
 
-### 系统自装 FFmpeg（无组件平台 / 精简包适用）
+### 系统自装 FFmpeg（精简包 / 自行构建适用）
 
 | 系统                   | 安装命令 / 方法                                                                                        | 验证                       |
 | -------------------- | ------------------------------------------------------------------------------------------------ | ------------------------ |
@@ -173,8 +174,9 @@ tuneux 在**符合 FFmpeg 开源协议**的前提下使用 FFmpeg：
 | macOS   | macOS 10.13（High Sierra）及以上 | x86_64（Intel）、aarch64（M 系列）         | 无                                                                             |
 | Linux   | 主流发行版（内核自带 ALSA 即可）         | x86_64、aarch64（另支持 armv7、riscv64 等） | libasound2（多数发行版预装）；随包 ffmpeg（播放 APE/WMA 等扩展格式）；桌面环境（媒体键经 MPRIS，GNOME/KDE 均可） |
 
-> 上表为 tuneux / tuneux-fx（TUI 双产品）的平台面。0.6.2 不发布 tuneux-max
-> 二进制发行包；可在支持的平台自行构建：`cargo build --release -p tuneux-max`
+> 上表为 tuneux / tuneux-fx（TUI 双产品）的平台面。0.7.0 起恢复 tuneux-max
+> 应用包，平台为 macOS 双架构、Windows x86_64 与 Linux x86_64；0.6.2 是仅提供
+> max 源码的历史例外。也可自行构建：`cargo build --release -p tuneux-max`
 > （GUI 依赖见「构建」节）。
 
 最低 Rust 工具链版本：**1.88+**（ratatui 0.30 要求）
@@ -209,39 +211,83 @@ cargo build --release -p tuneux-max
 cargo run --release -p tuneux-max
 ```
 
-编译产物为 `target/release/tuneux-max`（Windows 下 `tuneux-max.exe`）。0.6.2 不提供 max 预编译发行包；历史或后续应用包的形态与首次运行说明见「下载与首次运行」节。
+编译产物为 `target/release/tuneux-max`（Windows 下 `tuneux-max.exe`）。0.7.0 起提供 max 六平台预编译应用包，具体形态与首次运行说明见「下载与首次运行」节。
 
-> **Linux 上自行构建运行 max**：**Linux 应用包暂未提供，后续支持 tuneux-max 的 Linux 版本**；
-> 但 max 在 Linux 上可正常构建运行，方式即上面的 `cargo build --release -p tuneux-max`。
-> 与 TUI 的差别在依赖面：max 是 GUI 程序（egui / eframe），除音频后端所需的 ALSA 开发库外，
-> 还需 **X11 / Wayland 与 GL 相关开发库，具体包名视发行版而定**（TUI 只需 libasound2）。
-> Wayland 与 X11 环境下均可运行；原生文件对话框走 xdg-portal（纯 Rust，不引入 GTK 运行时依赖）。
+> **Linux 上 max 的构建与运行**：0.7.0 起提供 Linux x86_64 / ARM64 应用包；
+> 自行构建使用上面的 `cargo build --release -p tuneux-max`。运行需要发行版的
+> X11 / Wayland、GL 与 ALSA 运行库；自行构建还需对应开发库，具体包名视发行版而定。
+> TUI 的音频后端依赖为 libasound2。Wayland 与 X11 环境下均可运行。
+
+### 构建标准发行包
+
+三款产品共用 `tools/package-release.py`。默认读取当前产品的 `Cargo.toml` 版本号，
+按宿主系统选择 tar.gz 或 zip，并把产物写入 `dist/`。需要 Python 3.11+；
+Linux/macOS 通常使用 `python3`，Windows 可使用 `python` 或 `py -3`。
+
+先准备完整 FFmpeg 组件（默认查找仓外同级目录 `../ffmpeg/build/ffmpeg`），
+然后执行：
+
+```bash
+# 分别构建并打包（默认平台与版本自动识别）
+python3 tools/package-release.py --product tuneux
+python3 tools/package-release.py --product tuneux-fx
+python3 tools/package-release.py --product tuneux-max
+
+# 已有 release 二进制或自定义组件位置时
+python3 tools/package-release.py \
+  --product tuneux-max \
+  --no-build \
+  --binary target/release/tuneux-max \
+  --ffmpeg /path/to/ffmpeg
+```
+
+标准包包含程序、对应手册、`LICENSE`、第三方许可、语言表，以及对应产品
+应随附的插件和字体许可；FFmpeg 的 `bin/`、`licenses/` 与 `VERSIONS.txt`
+也是强制项，缺件即失败。自行制作 `linux-arm64` / `windows-arm64` 双 TUI
+精简包时可显式加 `--allow-missing-ffmpeg`，但正式 CI 发布不使用此例外。
+CI 与本地均调用此入口，产物命名与包内容使用同一规则。
+
+> Linux 上自行构建运行 max 仍需 X11 / Wayland 与 GL 开发库；TUI 只需
+> libasound2。打包不会消除这些构建依赖。
 
 ## 下载与首次运行
 
-| 系统      | CPU 架构              | 文件（以 v0.6.2 为例）                    |
-| ------- | ------------------- | ---------------------------------- |
-| Windows | x86_64（多数 PC）       | `tuneux-0.6.2-windows-x86_64.zip`  |
-| Windows | arm64               | `tuneux-0.6.2-windows-arm64.zip`   |
-| macOS   | Apple Silicon（M 系列） | `tuneux-0.6.2-macos-arm64.tar.gz`  |
-| macOS   | Intel               | `tuneux-0.6.2-macos-x86_64.tar.gz` |
-| Linux   | x86_64              | `tuneux-0.6.2-linux-x86_64.tar.gz` |
-| Linux   | arm64               | `tuneux-0.6.2-linux-arm64.tar.gz`  |
+0.7.0 的正式发行面为三产品 × 三系统 × 双架构，共 **18 个压缩包**，均附 FFmpeg。
+Linux 两架构的三产品程序及随包 FFmpeg 均以 **glibc 2.17** 为兼容基线。
 
-插件版 **tuneux-fx** 另有一套下载包（以 v0.6.2 为例），压缩包内额外含 `plugins/` 插件目录（均衡器 / 压缩器 / 可视化 ×2（能量条、频谱瀑布）/ 皮肤「磷光绿」「经典青」「深蓝」「终端原生」「黑白」「灰白」「暗彩」7 款，共 11 组签名三件套）与《插件开发指南.txt》：
+| 系统      | CPU 架构              | 文件（以 v0.7.0 为例）                    |
+| ------- | ------------------- | ---------------------------------- |
+| Windows | x86_64（多数 PC）       | `tuneux-0.7.0-windows-x86_64.zip`  |
+| Windows | arm64               | `tuneux-0.7.0-windows-arm64.zip`   |
+| macOS   | Apple Silicon（M 系列） | `tuneux-0.7.0-macos-arm64.tar.gz`  |
+| macOS   | Intel               | `tuneux-0.7.0-macos-x86_64.tar.gz` |
+| Linux   | x86_64              | `tuneux-0.7.0-linux-x86_64.tar.gz` |
+| Linux   | arm64               | `tuneux-0.7.0-linux-arm64.tar.gz`  |
+
+插件版 **tuneux-fx** 另有一套下载包（以 v0.7.0 为例），压缩包内额外含 `plugins/` 插件目录（均衡器 / 压缩器 / 可视化 ×2（能量条、频谱瀑布）/ 皮肤「磷光绿」「经典青」「深蓝」「终端原生」「黑白」「灰白」「暗彩」7 款，共 11 组签名三件套）与《插件开发指南.txt》：
 
 | 系统      | CPU 架构              | 文件                                    |
 | ------- | ------------------- | ------------------------------------- |
-| Windows | x86_64（多数 PC）       | `tuneux-fx-0.6.2-windows-x86_64.zip`  |
-| Windows | arm64               | `tuneux-fx-0.6.2-windows-arm64.zip`   |
-| macOS   | Apple Silicon（M 系列） | `tuneux-fx-0.6.2-macos-arm64.tar.gz`  |
-| macOS   | Intel               | `tuneux-fx-0.6.2-macos-x86_64.tar.gz` |
-| Linux   | x86_64              | `tuneux-fx-0.6.2-linux-x86_64.tar.gz` |
-| Linux   | arm64               | `tuneux-fx-0.6.2-linux-arm64.tar.gz`  |
+| Windows | x86_64（多数 PC）       | `tuneux-fx-0.7.0-windows-x86_64.zip`  |
+| Windows | arm64               | `tuneux-fx-0.7.0-windows-arm64.zip`   |
+| macOS   | Apple Silicon（M 系列） | `tuneux-fx-0.7.0-macos-arm64.tar.gz`  |
+| macOS   | Intel               | `tuneux-fx-0.7.0-macos-x86_64.tar.gz` |
+| Linux   | x86_64              | `tuneux-fx-0.7.0-linux-x86_64.tar.gz` |
+| Linux   | arm64               | `tuneux-fx-0.7.0-linux-arm64.tar.gz`  |
 
-**0.6.2 不提供 tuneux-max 预编译发行包**，只公开源码；可自行构建运行
-（`cargo build --release -p tuneux-max`，见「构建」节）。下方 max 首次运行说明
-适用于提供 max 应用包的历史或后续版本。
+**tuneux-max** 同样提供六个应用包：
+
+| 系统 | CPU 架构 | 文件 |
+| --- | --- | --- |
+| Windows | x86_64 | `tuneux-max-0.7.0-windows-x86_64.zip` |
+| Windows | arm64 | `tuneux-max-0.7.0-windows-arm64.zip` |
+| macOS | Apple Silicon（M 系列） | `tuneux-max-0.7.0-macos-arm64.zip` |
+| macOS | Intel | `tuneux-max-0.7.0-macos-x86_64.zip` |
+| Linux | x86_64 | `tuneux-max-0.7.0-linux-x86_64.tar.gz` |
+| Linux | arm64 | `tuneux-max-0.7.0-linux-arm64.tar.gz` |
+
+0.6.2 是仅提供 max 源码的历史例外。max 的 Windows / Linux ARM64 为新增
+预编译平台，个别图形驱动组合的兼容性仍需实机验证。
 
 > 预编译二进制未做代码签名，首次运行会被系统拦截，按下面步骤放行即可。
 > 若不想处理提示，用源码自行编译（`cargo build --release`）则不会有任何拦截。
@@ -261,7 +307,7 @@ cargo run --release -p tuneux-max
 cd ~/Downloads
 
 # 2. 解压
-tar xzf tuneux-0.6.2-macos-arm64.tar.gz
+tar xzf tuneux-0.7.0-macos-arm64.tar.gz
 
 # 3. 清除隔离属性（关键一步）
 xattr -cr tuneux
@@ -280,7 +326,7 @@ max 的交付物与 TUI 不同：归档是 `.zip`（不是 `.tar.gz`），解压
 
 **方式一：右键打开（推荐，不用终端）**
 
-1. 双击 `tuneux-max-0.6.1-macos-arm64.zip` 解压，进入含 `tuneux-max.app` 的那层版本文件夹
+1. 双击 `tuneux-max-0.7.0-macos-arm64.zip` 解压，进入含 `tuneux-max.app` 的那层版本文件夹
 2. 右键点 `tuneux-max.app` → 选「打开」
 3. 弹窗里再点「打开」；之后双击即可正常启动
 
@@ -290,13 +336,13 @@ max 的交付物与 TUI 不同：归档是 `.zip`（不是 `.tar.gz`），解压
 cd ~/Downloads
 
 # 1. 解压（文件名按架构替换：arm64 = Apple Silicon，x86_64 = Intel）
-ditto -x -k tuneux-max-0.6.1-macos-arm64.zip .
+ditto -x -k tuneux-max-0.7.0-macos-arm64.zip .
 
 # 2. 清除隔离属性：目标是 .app 这个 bundle，不是裸二进制
-xattr -cr tuneux-max-0.6.1-macos-arm64/tuneux-max.app
+xattr -cr tuneux-max-0.7.0-macos-arm64/tuneux-max.app
 
 # 3. 启动（双击 .app 亦可）
-open tuneux-max-0.6.1-macos-arm64/tuneux-max.app
+open tuneux-max-0.7.0-macos-arm64/tuneux-max.app
 ```
 
 若仍被拦：系统设置 › 隐私与安全性 › 拉到底部点「仍要打开」。若提示「已损坏，无法打开」，
@@ -309,13 +355,19 @@ open tuneux-max-0.6.1-macos-arm64/tuneux-max.app
 ### Linux 首次运行
 
 ```bash
-tar xzf tuneux-0.6.2-linux-x86_64.tar.gz
+# TUI；ARM64 设备把文件名中的 x86_64 改为 arm64
+tar xzf tuneux-0.7.0-linux-x86_64.tar.gz
 chmod +x tuneux
 ./tuneux
-```
 
-> tuneux-max 的 Linux 应用包暂未提供（后续支持 tuneux-max 的 Linux 版本）；
-> Linux 上可自行构建运行 max，见「构建 › 构建 tuneux-max（GUI 版）」。
+# max；进入版本目录后执行用户级安装，无需 sudo
+tar xzf tuneux-max-0.7.0-linux-x86_64.tar.gz
+cd tuneux-max-0.7.0-linux-x86_64
+./install.sh
+
+# 也可以不安装，直接运行包内程序
+./bin/tuneux-max
+```
 
 ## 项目代码约定
 

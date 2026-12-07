@@ -1,7 +1,7 @@
 =====================================================================
 tuneux 插件开发指南（host ABI v1）
 =====================================================================
-适用版本：tuneux-fx 0.6.x · host ABI v1（已冻结）
+适用版本：tuneux-fx 0.7.x · host ABI v1（已冻结）
 权威实现：crates/tuneux-pinx/src/runtime.rs 模块文档（host ABI 的单一事实
 来源，本指南与其不一致时以代码为准）。
 
@@ -208,9 +208,9 @@ manifest 原文和签名必须一致。
   band_mid      三桶能量中频桶颜色（缺省回落 bar_fg）
   band_high     三桶能量高频桶颜色（缺省回落 bar_fg）
   block_spectrum 布尔：频谱柱改为实心色块（缺省 false）
-  monochrome    布尔：封面单色渲染（缺省 false）；fx 中只作用于封面像素，
-                 基础版还让电平表去彩色
-  dim_screen    布尔：封面反射式 TFT 调色（缺省 false）；fx 中只作用于
+  monochrome    布尔：封面单色渲染（缺省 false）；fx / max 中只作用于
+                 封面像素，基础版还让电平表去彩色
+  dim_screen    布尔：封面反射式 TFT 调色（缺省 false）；fx / max 中只作用于
                  封面像素，基础版还压暗电平黄 / 红档
   bar_style     频谱柱字符风格：matrix（细字符雨，默认）/ blocks（块字符）
                 / ascii（#*= 复古）/ hanzi（汉字柱，2 列宽、横向分辨率减半）

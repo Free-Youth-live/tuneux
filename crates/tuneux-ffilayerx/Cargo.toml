@@ -1,0 +1,43 @@
+# =============================================================================
+# tuneux-ffilayerx · 内核 FFI 层（lib，cdylib + rlib）
+#
+# 版权所有 © 2026 不羁的青春（FreeYouth）
+# 本项目采用木兰宽松许可证，第 2 版（MulanPSL-2.0）开源。
+# =============================================================================
+
+[package]
+name = "tuneux-ffilayerx"
+version = "0.1.0"
+edition = "2021"
+license = "MulanPSL-2.0"
+authors = ["不羁的青春（FreeYouth）"]
+description = "tuneux 内核 FFI 层：Android/iOS 经 UniFFI、鸿蒙经 Node-API/C ABI 调用 corex/mediax/pinx；命令 / 状态快照 / 事件回调三形态"
+rust-version = "1.88"
+
+[lib]
+# cdylib 供 Android/iOS 动态加载，staticlib 链入鸿蒙 Node-API 薄壳；rlib 供本仓测试。
+crate-type = ["cdylib", "rlib", "staticlib"]
+name = "tuneux_ffilayerx"
+
+[lints.rust]
+# FFI 边界 crate 例外：UniFFI 宏展开含 unsafe 导出符号；Android 初始化与
+# OHOS C ABI 的手写 unsafe 分别集中在 android.rs / ohos.rs，其余代码保持安全 Rust。
+unsafe_code = "allow"
+
+[lints.clippy]
+# 与 workspace 同款红线（不支持按工具表继承，逐条对齐防漂移）。
+unwrap_used = "deny"
+
+[dependencies]
+uniffi.workspace = true
+tuneux-corex = { path = "../tuneux-corex" }
+# 设备端第一方插件（wasmi）装载验证。
+tuneux-pinx = { path = "../tuneux-pinx" }
+# CUE 解析（伴生文件分轨）。
+tuneux-mediax = { path = "../tuneux-mediax" }
+
+# Android：cpal/oboe 经 ndk-context 需要 JavaVM + Context（见 src/android.rs）。
+# jni 仅用于该初始化入口；UniFFI 绑定本身仍走 JNA。
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"

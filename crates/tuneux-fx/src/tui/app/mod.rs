@@ -148,6 +148,10 @@ pub struct App {
     pub current_metadata: Option<TrackMetadata>,
     /// 元数据缓存（路径 → 元数据），避免重复读盘解析。
     pub metadata_cache: HashMap<PathBuf, TrackMetadata>,
+    /// 启动恢复与扫描合入共用的后台元数据池。
+    pub metadata_pool: tuneux_mediax::metadata_pool::MetadataPool,
+    /// 已提交、尚未回填的路径，防止同一文件在结果到达前重复排队。
+    pub metadata_pending: std::collections::HashSet<PathBuf>,
     /// 搜索模式：true 时输入框收字符、键全被吃，不再走全局快捷键。
     pub search_mode: bool,
     /// 搜索关键词（空 = 不过滤）。
@@ -470,7 +474,7 @@ pub struct PluginRow {
 
 /// 加载全部第一方可视化面板插件（能力 `meter_read`）：扫描 plugins/ 下
 ///「可视化-*」前缀的全部 .wasm，逐份验签（仅 Trusted 入清单）、init。
-/// 与皮肤同口径：文件缺失 / 验签非 Trusted / 解析失败 → 跳过（记核查日志）。
+/// 与皮肤同口径：文件缺失 / 验签非 Trusted / 解析失败 → 跳过；成功装载并 init 后记录。
 /// 可视化插件不占效果器槽位（init 传 0）；tick 为可选导出。
 fn load_visual_plugins(engine: &audio::Engine) -> Vec<LoadedVisual> {
     let allowed = [tuneux_pinx::Capability::MeterRead];
@@ -514,7 +518,7 @@ fn load_visual_plugins(engine: &audio::Engine) -> Vec<LoadedVisual> {
 ///
 /// 能力面固定收紧为 `[theme]`——manifest 多声明的能力一律不授予（纵深
 /// 防御，与效果器插件的「清单声明即授予」口径不同）。任一文件缺失 /
-/// 验签非 Trusted / 解析失败 → 跳过该份（记核查日志），不阻断启动。
+/// 验签非 Trusted / 解析失败 → 跳过该份；成功装载并 init 后记录，不阻断启动。
 /// 清单按双端共享主题顺序排序；无皮肤文件时选择器只剩内置藏青。
 fn load_skin_palettes(engine: &audio::Engine) -> Vec<LoadedSkin> {
     let allowed = [tuneux_pinx::Capability::Theme];
@@ -579,14 +583,20 @@ fn sort_skins(skins: &mut [LoadedSkin]) {
     });
 }
 
-pub(crate) const BUILTIN_SKIN_INDEX: usize = 4;
+const BUILTIN_SKIN_INDEX: usize = 4;
 const DEFAULT_SKIN_NAME: &str = "终端原生";
 
+/// 内置藏青位于深蓝之后；皮肤缺件时前移到实际插入位，不从清单中消失。
+pub(crate) fn builtin_skin_index(skins: &[LoadedSkin]) -> usize {
+    skins.len().min(BUILTIN_SKIN_INDEX)
+}
+
 pub(crate) fn skin_by_index(skins: &[LoadedSkin], index: usize) -> Option<&LoadedSkin> {
-    if index == BUILTIN_SKIN_INDEX {
+    let builtin = builtin_skin_index(skins);
+    if index == builtin {
         return None;
     }
-    let skin_index = if index < BUILTIN_SKIN_INDEX {
+    let skin_index = if index < builtin {
         index
     } else {
         index.checked_sub(1)?
@@ -600,21 +610,16 @@ fn skin_index_by_name(skins: &[LoadedSkin], name: &str) -> usize {
     } else {
         name
     };
+    let builtin = builtin_skin_index(skins);
     skins
         .iter()
         .position(|skin| skin.name == wanted)
-        .map(|index| {
-            if index < BUILTIN_SKIN_INDEX {
-                index
-            } else {
-                index + 1
-            }
-        })
-        .unwrap_or(BUILTIN_SKIN_INDEX)
+        .map(|index| if index < builtin { index } else { index + 1 })
+        .unwrap_or(builtin)
 }
 
 fn skin_name_by_index(skins: &[LoadedSkin], index: usize) -> String {
-    if index == BUILTIN_SKIN_INDEX {
+    if index == builtin_skin_index(skins) {
         return "藏青".to_string();
     }
     skin_by_index(skins, index)
@@ -625,6 +630,15 @@ fn skin_name_by_index(skins: &[LoadedSkin], index: usize) -> String {
 impl App {
     /// 新建应用状态：启动引擎、打开浏览器（上次目录）、恢复播放列表。
     pub fn new(config: &Config) -> Self {
+        Self::new_with_audio(config, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_audio(config: &Config) -> Self {
+        Self::new_with_audio(config, false)
+    }
+
+    fn new_with_audio(config: &Config, enable_audio: bool) -> Self {
         let initial = config.effective_last_dir();
         // 解析配置里的介质风格（同源解析一次，供引擎下发与 App 字段共用）。
         let medium: audio::PlaybackMedium = config
@@ -635,12 +649,16 @@ impl App {
         let i18n = crate::config::build_i18n(&config.lang);
         // 启动音频引擎；失败不阻塞程序，错误经 last_error 通道显示
         //（避免 raw 模式下 eprintln 花屏）。
-        let (engine, engine_init_error) = match audio::Engine::new(config.volume) {
-            Ok(e) => (Some(e), None),
-            Err(e) => (
-                None,
-                Some(i18n.t("msg.engine_fail").replace("{}", &e.to_string())),
-            ),
+        let (engine, engine_init_error) = if enable_audio {
+            match audio::Engine::new(config.volume) {
+                Ok(e) => (Some(e), None),
+                Err(e) => (
+                    None,
+                    Some(i18n.t("msg.engine_fail").replace("{}", &e.to_string())),
+                ),
+            }
+        } else {
+            (None, None)
         };
         // 启动即下发介质风格，避免配置与声音不一致（介质纯声音修饰、无画面）。
         // 一并下发 ReplayGain 开关（默认关）。
@@ -675,7 +693,12 @@ impl App {
         let skin_sel = skin_index_by_name(&skins, &config.skin);
         let skin = skin_by_index(&skins, skin_sel).map(|skin| skin.palette);
         // 恢复播放列表持久化状态（独立文件）。
-        let (playlist_state, playlist_status) = config::load_playlist_state_with_status();
+        let (mut playlist_state, playlist_status) = config::load_playlist_state_with_status();
+        // 加载期清洗：历史上经单文件入口混入的非音频条目（封面图 / .nfo 等）
+        // 就地剔除，避免 5 秒持久化把脏条目继续落盘（与 max 同口径）。
+        playlist_state
+            .items
+            .retain(|item| tuneux_mediax::m3u::is_playlist_item_path(&item.path));
         // 文件损坏：走 UI 通道提示（此处已在 raw 模式，eprintln 会弄脏备用屏）；
         // 备份与停写锁已在加载函数内完成，本次会话不会覆写原文件。
         // 文案构造用 commonx 统一口径（备份成败两分支，含单元测试）。
@@ -687,27 +710,27 @@ impl App {
 
         let mut playlist = Playlist::new();
         let shuffle_mode = match config.shuffle_mode.as_str() {
-            "off" if config.shuffle => tuneux_mediax::ShuffleMode::Tracks,
+            // 旧配置只有 `shuffle = true` 时 `shuffle_mode` 反序列化为空串，
+            // 必须一并视作 off 才能命中迁移；此前只匹配 "off"，旧随机设置
+            // 被静默丢弃。
+            "off" | "" if config.shuffle => tuneux_mediax::ShuffleMode::Tracks,
             name => tuneux_mediax::ShuffleMode::parse(name),
         };
         playlist.set_shuffle_mode(shuffle_mode);
         playlist.set_view(config.playlist_view);
 
-        // 恢复上次播放列表并预提取元数据（多列展示立即正确）。
-        // 失效路径（文件已删除/移动）自动跳过。
-        let mut metadata_cache = HashMap::new();
+        // 恢复条目立即显示；标签由后台池流式回填，启动不逐曲同步读盘。
+        // 同一文件的 CUE 分轨只提交一次；失效路径自动跳过。
+        let metadata_cache = HashMap::new();
+        let metadata_pool = tuneux_mediax::metadata_pool::MetadataPool::new();
+        let mut metadata_pending = std::collections::HashSet::new();
         for item in &playlist_state.items {
             if !item.path.exists() {
                 continue;
             }
             playlist.add(item.clone());
-            if !metadata_cache.contains_key(&item.path) {
-                let mut md = TrackMetadata::from_file(&item.path);
-                // 剥离封面原始字节（与热路径 media.rs 同口径）：from_file 会
-                // 填入内嵌封面或同目录约定图片——不剥离则同专辑每首各持一份
-                // 相同封面副本（2000 首 × 1MB cover.jpg ≈ 2 GB 重复字节）。
-                md.cover = None;
-                metadata_cache.insert(item.path.clone(), md);
+            if metadata_pending.insert(item.path.clone()) {
+                metadata_pool.submit(item.path.clone());
             }
         }
 
@@ -798,6 +821,8 @@ impl App {
             current_path: None,
             current_metadata: None,
             metadata_cache,
+            metadata_pool,
+            metadata_pending,
             search_mode: false,
             search_query: String::new(),
             search_target: SearchTarget::Playlist,
@@ -1321,7 +1346,7 @@ impl App {
                 return true;
             }
             KeyCode::Char('d') => {
-                self.remove_selected_track();
+                self.remove_selected_track(config);
                 return true;
             }
             KeyCode::Char('g') => {
@@ -1611,9 +1636,8 @@ impl App {
         let cmd = parts.next().unwrap_or("").to_lowercase();
         match cmd.as_str() {
             "quit" | "q" | "exit" => {
-                // 退出交由主循环：这里用标志位不合适，直接提示用 q 键。
-                let m = self.i18n.t("msg.quit_hint").into_owned();
-                self.flash_message(&m);
+                // 命令与菜单共用退出标志，主循环在事件处理后统一收尾。
+                self.quit_requested = true;
             }
             "volume" | "vol" => {
                 // is_finite 校验："nan"/"inf" 能 parse 成功但 clamp 对 NaN 失效，
@@ -1888,7 +1912,7 @@ impl App {
                 self.load_playlist_m3u(&path, config);
             }
             // —— 编辑 ——
-            MenuAction::RemoveSelected => self.remove_selected_track(),
+            MenuAction::RemoveSelected => self.remove_selected_track(config),
             MenuAction::ClearPlaylist => self.request_clear_playlist(),
             MenuAction::Search => self.open_search_for_focus(),
             MenuAction::Properties => self.properties_visible = true,
@@ -2411,6 +2435,27 @@ impl App {
             fs_browser::Entry::File { path, .. } => {
                 let was_empty = self.playlist.is_empty();
                 let path = path.clone();
+                if tuneux_commonx::fs_browser::is_m3u_file(&path) {
+                    match self.load_m3u(&path, config) {
+                        Ok(added) => {
+                            let msg = self.i18n.t("msg.added").replace("{}", &added.to_string());
+                            self.flash_message(&msg);
+                            if was_empty && added > 0 {
+                                let first =
+                                    self.playlist.display_order().first().copied().unwrap_or(0);
+                                self.playlist.set_selected(first);
+                                self.play_manually_and_update_current(first, config);
+                            }
+                        }
+                        Err(error) => {
+                            self.flash_message(&format!(
+                                "{}：{error}",
+                                self.i18n.t("msg.load_fail")
+                            ));
+                        }
+                    }
+                    return;
+                }
                 // .cue 文件：按 FILE 引用展开分轨（cue+bin / cue+flac 镜像场景）。
                 if fs_browser::is_cue_file(&path) {
                     match cue::cue_items_from_cue_file(&path) {
@@ -2439,6 +2484,14 @@ impl App {
                         self.playlist.set_selected(first);
                         self.play_manually_and_update_current(first, config);
                     }
+                    return;
+                }
+                // 入口守卫：只接受可播路径（与目录扫描池 / M3U 导入同一判据，
+                // 即音频与视频容器，外加 .cue）。此前普通文件分支不过滤——封面图、
+                // .nfo 等任意文件都能混入播放列表。
+                if !tuneux_mediax::m3u::is_playlist_item_path(&path) {
+                    let msg = self.i18n.t("msg.not_audio").into_owned();
+                    self.flash_message(&msg);
                     return;
                 }
                 // 整轨 + 同名 .cue → 展开为多首 CUE 曲目；否则按普通文件加入。
@@ -2590,23 +2643,7 @@ impl App {
     /// 从 m3u 加载路径加入播放列表。返回实际加入的条目数
     ///（去重开启时可能小于路径数——提示按实际加入数显示）。
     fn load_m3u(&mut self, path: &std::path::Path, config: &mut Config) -> Result<usize, String> {
-        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let paths = tuneux_mediax::m3u::parse(&content);
-        if paths.is_empty() {
-            return Err(self.i18n.t("msg.m3u_empty").into_owned().to_string());
-        }
-        // 相对路径按 m3u 文件所在目录解析（外部播放器导出的 m3u 主流写法）。
-        let base = path.parent().unwrap_or(std::path::Path::new(""));
-        let resolved: Vec<std::path::PathBuf> = paths
-            .iter()
-            .map(|p| {
-                if p.is_absolute() {
-                    p.clone()
-                } else {
-                    base.join(p)
-                }
-            })
-            .collect();
+        let resolved = tuneux_mediax::m3u::read_paths(path)?;
         let before = self.playlist.len();
         self.add_files_to_playlist(&resolved, config);
         let added = self.playlist.len() - before;
@@ -2782,6 +2819,14 @@ impl App {
             }
         } else if let Some(fs_browser::Entry::File { path, .. }) = self.browser.current() {
             let path = path.clone();
+            if tuneux_commonx::fs_browser::is_m3u_file(&path) {
+                self.clear_playlist();
+                self.load_playlist_m3u(&path, config);
+                if was_searching {
+                    self.exit_browser_search();
+                }
+                return;
+            }
             // .cue 文件：按 FILE 引用展开分轨并播放第一轨（镜像场景入口）。
             if fs_browser::is_cue_file(&path) {
                 match cue::cue_items_from_cue_file(&path) {
@@ -2911,8 +2956,8 @@ impl App {
         self.browser.end_search();
     }
 
-    /// 删除选中的曲目（选中专辑组头时忽略）。
-    fn remove_selected_track(&mut self) {
+    /// 删除选中的曲目（选中专辑组头时忽略）；删除后同步刷新预载目标。
+    fn remove_selected_track(&mut self, config: &Config) {
         let Some(playlist::Selection::Track(index)) = self.playlist.selected().cloned() else {
             return;
         };
@@ -2927,10 +2972,12 @@ impl App {
         if self.playlist.is_empty() {
             self.reset_current_track_state();
         }
+        self.refresh_preload(config);
     }
 
     /// 清空播放列表（含停止播放、清空曲目元数据与歌词/封面）。
     fn clear_playlist(&mut self) {
+        self.scan_pool.reset();
         if let Some(engine) = &self.engine {
             engine.send(audio::AudioCmd::Stop);
         }
@@ -3188,7 +3235,7 @@ mod tests {
     #[test]
     fn filter_panel_esc_closes_even_without_free_slot() {
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.filter_visible = true;
         if let Some(e) = &app.engine {
             for p in e.filter_slots() {
@@ -3203,6 +3250,7 @@ mod tests {
     /// 滤波槽位只记账一次——连续按键写同一槽位（步进累积生效），
     /// 其他槽位保持默认（修复前每键重查 alloc，调节漂移到下一个空闲槽）。
     #[test]
+    #[cfg_attr(windows, ignore = "requires a real audio device")]
     fn filter_panel_books_single_slot_and_writes_consistently() {
         let config = crate::config::Config::default();
         let mut app = App::new(&config);
@@ -3235,7 +3283,7 @@ mod tests {
     #[test]
     fn slash_does_not_open_search_in_cover_browser() {
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.left_panel = LeftPanel::CoverBrowser;
         let slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
         app.focus = playlist::Panel::Playlist;
@@ -3252,7 +3300,7 @@ mod tests {
     #[test]
     fn manual_playback_restores_failure_count() {
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.playlist.add(playlist::PlaylistItem {
             path: std::path::PathBuf::from("/music/manual-recovery.flac"),
             album: None,

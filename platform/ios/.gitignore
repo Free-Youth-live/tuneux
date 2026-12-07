@@ -1,0 +1,7 @@
+build/
+DerivedData/
+Generated/
+Native/
+xcuserdata/
+*.xcuserstate
+.DS_Store

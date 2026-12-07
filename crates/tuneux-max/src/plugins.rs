@@ -350,6 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn bundled_skin_options_match_fx() {
+        let skins = load_skins(None);
+        let find = |name: &str| {
+            skins
+                .iter()
+                .find(|loaded| loaded.name == name)
+                .map(|loaded| &loaded.skin)
+                .expect("官方皮肤应已加载")
+        };
+        assert!(find("经典青").border.is_some(), "具名 cyan 应被解析");
+        assert!(find("黑白").monochrome);
+        assert!(find("黑白").block_spectrum);
+        assert!(find("灰白").monochrome);
+        assert!(find("暗彩").dim_screen);
+        assert!(!find("终端原生").monochrome);
+        assert_eq!(
+            find("终端原生").level_mid,
+            Some(eframe::egui::Color32::YELLOW)
+        );
+        assert_eq!(
+            find("终端原生").level_high,
+            Some(eframe::egui::Color32::RED)
+        );
+    }
+
+    #[test]
     fn sort_skins_puts_unknown_names_last() {
         let mut skins = vec![
             LoadedSkin {

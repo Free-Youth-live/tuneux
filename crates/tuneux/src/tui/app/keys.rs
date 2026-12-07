@@ -342,6 +342,14 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.save_playlist_m3u();
+            return true;
+        }
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.load_playlist_m3u(config);
+            return true;
+        }
 
         // —— 关于弹窗（最优先：任意键关闭并吃掉，避免误触发其它操作）——
         if self.about_visible {
@@ -354,12 +362,13 @@ impl App {
             return true;
         }
 
-        // 清空确认：5 秒过期（与提示同寿命），或按非 x 键取消。
+        // 清空确认：5 秒过期；只有不带修饰键的第二次 x 可确认，其它键取消。
         if self.pending_clear {
             let expired = self
                 .pending_clear_at
                 .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(5));
-            if expired || !matches!(key.code, KeyCode::Char('x')) {
+            let is_plain_x = matches!(key.code, KeyCode::Char('x')) && key.modifiers.is_empty();
+            if expired || !is_plain_x {
                 self.pending_clear = false;
                 self.pending_clear_at = None;
             }
@@ -567,7 +576,7 @@ impl App {
             }
             KeyCode::Char('d') => {
                 // d：删除选中的曲目（选中组头时忽略）。
-                self.remove_selected_track();
+                self.remove_selected_track(config);
                 return true;
             }
             KeyCode::Char('g') => {

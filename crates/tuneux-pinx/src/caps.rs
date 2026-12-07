@@ -165,7 +165,7 @@ pub fn arbitrate(
     {
         return Err(CapError::NetworkExclusive);
     }
-    // 网络可用性：特性未开启时，允许集里不该出现网络能力。
+    // 网络可用性：特性未开启时，最终授予集里不该出现网络能力。
     if granted.contains(&Capability::Network) && !network_available() {
         return Err(CapError::NetworkUnavailable);
     }

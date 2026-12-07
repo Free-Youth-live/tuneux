@@ -17,6 +17,7 @@ use crate::tui::palette;
 use tuneux_corex as audio;
 use tuneux_displayx::rng_next;
 use tuneux_mediax::BarStyle;
+use unicode_width::UnicodeWidthStr;
 
 /// 实时电平柱图：左右声道分别用一条**水平**柱显示。
 ///
@@ -141,9 +142,12 @@ pub(super) fn draw_band_column(
         style.pool()
     };
     let col_w = style.col_width();
-    // 每行布局：标签（低/中/高，各 2 列）+ 柱体；柱体填满剩余宽度，
-    // 面板越宽柱越长。
-    let label_w = 2usize;
+    // 标签宽度按当前语言的最大显示宽度计算，英文 Low/Mid/High 不再被按两列截断。
+    let label_w = buckets
+        .iter()
+        .map(|(name, _)| UnicodeWidthStr::width(*name))
+        .max()
+        .unwrap_or(0);
     let bar_cols = (inner.width as usize).saturating_sub(label_w) / col_w;
     if bar_cols == 0 {
         return;

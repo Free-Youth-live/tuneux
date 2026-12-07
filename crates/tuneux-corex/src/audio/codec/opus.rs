@@ -17,17 +17,18 @@
 //! - **时长**：首版不解析（`duration = None`），避免为读最后一页而
 //!   反向扫描文件；不影响播放，仅 TUI 时长显示暂缺。
 
-use std::path::Path;
-
 use opus_decoder::{OpusDecoder, OpusError};
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
 use super::ogg_opus::{looks_like_ogg_opus, OggOpusReader, OggSeekPoint};
+use super::source::MediaSource;
 
 /// OpusHead 头包魔数。
 const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
 /// OpusTags 头包魔数（注释 / 元数据包，解码时跳过）。
 const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
+/// Opus 音频包协议上限（RFC 6716 §3.4）；头包不受此限。
+const MAX_AUDIO_PACKET_LEN: usize = 1275;
 /// OpusHead 头包最小长度：魔数 8 + 版本 1 + 声道 1 + 预跳过 2
 /// + 输入采样率 4 + 增益 2 + 映射族 1 = 19 字节。
 const OPUS_HEAD_MIN_LEN: usize = 19;
@@ -88,24 +89,23 @@ fn is_header_packet(packet: &[u8]) -> bool {
 /// 供直通判断（[`super::decoder::probe_sample_rate`]）：Opus 输出率由
 /// OpusHead 决定（8/12/16/24/48k 原生；44.1k 等按 48k 编码），并非恒 48k——
 /// 读头而非硬编码，避免把 24k 语音文件误判成 48k 直通（会变调）。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
     // 第一个逻辑包必为 OpusHead（RFC 7845 §4.2），读它即可，不建解码器。
-    let head_packet = OggOpusReader::open(path).ok()?.next_packet().ok()??;
+    let head_packet = OggOpusReader::open(source).ok()?.next_packet().ok()??;
     let (input_rate, _, _, _) = parse_opus_head(&head_packet).ok()?;
     Some(choose_output_rate(input_rate))
 }
 
-/// 判断路径是否应交给 Opus 后端：扩展名为 `.opus`，或 Ogg 首包魔数为 OpusHead。
-pub(crate) fn is_opus_path(path: &Path) -> bool {
-    if path
+/// 判断源是否应交给 Opus 后端：扩展名为 `.opus`，或 Ogg 首包魔数为 OpusHead。
+pub(crate) fn is_opus_source(source: &MediaSource) -> bool {
+    if source
         .extension()
-        .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("opus"))
         .unwrap_or(false)
     {
         return true;
     }
-    looks_like_ogg_opus(path)
+    looks_like_ogg_opus(source)
 }
 
 /// Opus 解码后端（内部实现，经 [`super::decoder::open_backend`] 分发）。
@@ -133,9 +133,9 @@ pub(crate) struct OpusBackend {
 }
 
 impl OpusBackend {
-    /// 打开 `.opus` 文件：解析头包、建立解码器、准备预跳过。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        let mut reader = OggOpusReader::open(path)?;
+    /// 打开 `.opus` 媒体源：解析头包、建立解码器、准备预跳过。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let mut reader = OggOpusReader::open(source)?;
 
         // 第一个逻辑包必为 OpusHead（RFC 7845 §4.2：ID 头在 BOS 页）。
         let head_packet = reader
@@ -181,6 +181,14 @@ impl OpusBackend {
 
     /// 解码单个原始 Opus 包为交错 f32 样本（不做预跳过）。
     fn decode_packet(&mut self, packet: &[u8]) -> Result<Vec<f32>, DecodeError> {
+        // 音频包协议上限 1275 字节（RFC 6716 §3.4）：在协议层校验；Ogg 组装层
+        // 不能套用该上限——OpusTags 头包可任意长（含封面），此前把两处混用
+        // 导致大标签 .opus 整文件打不开。
+        if packet.len() > MAX_AUDIO_PACKET_LEN {
+            return Err(DecodeError::Decode(
+                "Opus 音频包超过 1275 字节上限".to_string(),
+            ));
+        }
         // 预分配最大帧缓冲；decode_float 只写实际样本数，再截断。
         let max = self.decoder.max_frame_size_per_channel();
         let mut pcm = vec![0.0f32; max * self.channels];
@@ -588,7 +596,7 @@ mod tests {
     #[test]
     fn seek_beyond_end_fallback_path_clamps_to_end() {
         let path = write_header_only_opus();
-        let mut b = OpusBackend::open(&path).expect("应能打开");
+        let mut b = OpusBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let r = b.seek(999.0).expect("越界 seek 应钳到末尾返回 Ok");
         assert_eq!(r, 0.0, "流末 granule=0，换算末尾秒数应为 0.0");
         assert!(
@@ -605,7 +613,7 @@ mod tests {
     #[test]
     fn seek_to_zero_restores_pre_skip_counter() {
         let path = write_header_only_opus();
-        let mut b = OpusBackend::open(&path).expect("应能打开");
+        let mut b = OpusBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let r = b.seek(0.0).expect("seek(0) 应成功");
         assert_eq!(r, 0.0);
         assert!(

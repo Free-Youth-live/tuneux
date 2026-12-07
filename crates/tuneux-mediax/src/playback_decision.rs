@@ -51,7 +51,7 @@ pub const CONSECUTIVE_FAILURE_LIMIT: u32 = 10;
 ///
 /// - 未达上限：计数 +1，继续自动跳曲；
 /// - 达到上限：计数**保持在上限**（饱和），停止自动跳曲——清零只在
-///   用户用户手动发起点播时发生，保证持续故障不会造成「每 10 次再循环一轮」。
+///   用户手动发起点播时发生，保证持续故障不会造成「每 10 次再循环一轮」。
 ///
 /// 纯函数（无引擎 / 无 UI），便于单测 9 / 10 / 11 / 20 次等边界。
 pub fn advance_failure_count(current: u32) -> (u32, bool) {
@@ -106,9 +106,80 @@ pub fn single_repeat_decision(is_playing: bool, cue: Option<&CueRef>) -> Playbac
     }
 }
 
+/// 返回曲目应使用的 ReplayGain 线性增益：普通文件读缓存并把 dB 转为线性值；
+/// 无缓存或 CUE 分轨返回 1.0，避免分轨之间或分轨与整轨之间错误套用测量值。
+pub fn replay_gain_for_item(
+    cache: &std::collections::BTreeMap<std::path::PathBuf, f64>,
+    path: &std::path::Path,
+    is_cue: bool,
+) -> f32 {
+    if is_cue {
+        return 1.0;
+    }
+    cache
+        .get(path)
+        .copied()
+        .map(|db| 10f64.powf(db / 20.0) as f32)
+        .unwrap_or(1.0)
+}
+
+/// 把引擎测量结果整理为可归档的 `(路径, dB)`：缺路径、缺测量值或 CUE 分轨均不归档。
+pub fn replay_gain_measurement_to_cache(
+    measured_db: Option<f64>,
+    path: Option<std::path::PathBuf>,
+    is_cue: bool,
+) -> Option<(std::path::PathBuf, f64)> {
+    if is_cue {
+        None
+    } else {
+        path.zip(measured_db)
+    }
+}
+
+/// 将测量结果直接写入 `BTreeMap` 缓存；带独立 LRU 策略的产品可改用上一纯函数自行归档。
+pub fn cache_replay_gain_measurement(
+    measured_db: Option<f64>,
+    path: Option<std::path::PathBuf>,
+    is_cue: bool,
+    cache: &mut std::collections::BTreeMap<std::path::PathBuf, f64>,
+) {
+    if let Some((path, db)) = replay_gain_measurement_to_cache(measured_db, path, is_cue) {
+        cache.insert(path, db);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_gain_uses_cache_and_bypasses_cue() {
+        let path = std::path::PathBuf::from("track.flac");
+        let cache = std::collections::BTreeMap::from([(path.clone(), 20.0)]);
+        assert_eq!(replay_gain_for_item(&cache, &path, false), 10.0);
+        assert_eq!(replay_gain_for_item(&cache, &path, true), 1.0);
+        assert_eq!(
+            replay_gain_for_item(&cache, std::path::Path::new("missing.flac"), false),
+            1.0
+        );
+        assert_eq!(
+            replay_gain_measurement_to_cache(Some(-6.0), Some(path.clone()), false),
+            Some((path.clone(), -6.0))
+        );
+        assert_eq!(
+            replay_gain_measurement_to_cache(Some(-6.0), Some(path.clone()), true),
+            None
+        );
+        assert_eq!(
+            replay_gain_measurement_to_cache(None, Some(path.clone()), false),
+            None
+        );
+        let mut archived = std::collections::BTreeMap::new();
+        cache_replay_gain_measurement(Some(-6.0), Some(path.clone()), false, &mut archived);
+        assert_eq!(archived.get(&path), Some(&-6.0));
+        cache_replay_gain_measurement(Some(2.0), Some(path), true, &mut archived);
+        assert_eq!(archived.len(), 1);
+    }
 
     fn cue(start_ms: u64, end_ms: Option<u64>) -> CueRef {
         CueRef {

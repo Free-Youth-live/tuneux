@@ -41,6 +41,8 @@ type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// 程序入口：加载配置 → 初始化终端 → 主循环 → 退出时保存配置、恢复终端。
 fn main() -> AppResult<()> {
+    // 启动时清理上次崩溃残留的本族临时件/探测件（程序目录与配置回退目录）。
+    tuneux_commonx::startup_cleanup("tuneux-fx");
     let mut config = config::load();
     let terminal = init_terminal()?;
     // 进入 raw 模式 + 备用屏后安装 panic hook：任何 panic 都必须先恢复终端。
@@ -97,6 +99,7 @@ fn run(
     let mut app = App::new(config);
     // 上次自动保存时间：定期落盘，防直接关窗口丢状态。
     let mut last_save = std::time::Instant::now();
+    let mut non_utf8_save_warned = false;
     // 上一帧时刻：用于计算帧间隔，驱动频谱峰值按秒衰减（帧率无关）。
     let mut last_frame = std::time::Instant::now();
     let mut scan_added = 0usize;
@@ -213,13 +216,12 @@ fn run(
                 Event::Mouse(me) => {
                     app.handle_mouse(me, config);
                     config.last_dir = Some(app.browser.cwd().to_path_buf());
-                    // 菜单「文件 › 退出」经鼠标路径触发时走标志位退出
-                    //（键盘路径由 handle_key 直接返回 false）。
-                    if app.quit_requested {
-                        break;
-                    }
                 }
                 _ => {}
+            }
+            // 菜单与命令模式共用退出标志；键盘直接退出仍由 handle_key 返回 false。
+            if app.quit_requested {
+                break;
             }
         }
 
@@ -236,11 +238,12 @@ fn run(
         if got_finished {
             app.consecutive_failures = 0;
             // ReplayGain：曲目播完，缓存其测量增益（下次播放该曲生效）。
-            if let Some(db) = app.engine.as_ref().and_then(|e| e.take_measured_gain_db()) {
-                if let Some(path) = app.current_path.clone() {
-                    app.replay_gain_cache.insert(path, db);
-                }
-            }
+            tuneux_mediax::cache_replay_gain_measurement(
+                app.engine.as_ref().and_then(|e| e.take_measured_gain_db()),
+                app.current_path.clone(),
+                app.current_item_is_cue(),
+                &mut app.replay_gain_cache,
+            );
             let outcome = app.playlist.next(config.repeat);
             match outcome {
                 NavOutcome::Switch(_) | NavOutcome::Repeat => {
@@ -301,7 +304,7 @@ fn run(
             while drained < 64 {
                 match app.scan_pool.try_recv() {
                     Some(tuneux_mediax::scan_pool::ScanEvent::Items(batch)) => {
-                        let was_idle = app.current_path.is_none();
+                        let was_empty = app.playlist.is_empty();
                         // 回填元数据缓存：标题/歌手搜索对刚加入的未播曲目可命中。
                         app.fill_scan_metadata_cache(&batch);
                         drained += batch.len();
@@ -312,9 +315,11 @@ fn run(
                             app.playlist.add_many(batch);
                             count
                         };
-                        if was_idle && app.playlist.current_index().is_none() {
-                            app.playlist.jump_to(0);
-                            app.handle_nav_outcome(playlist::NavOutcome::Switch(0), config);
+                        if was_empty && app.playlist.current_index().is_none() {
+                            if let Some(first) = app.playlist.display_order().first().copied() {
+                                app.playlist.jump_to(first);
+                                app.handle_nav_outcome(playlist::NavOutcome::Switch(first), config);
+                            }
                         }
                     }
                     Some(tuneux_mediax::scan_pool::ScanEvent::CueError { path, message }) => {
@@ -333,6 +338,8 @@ fn run(
                 scan_added = 0;
             }
         }
+        // 启动恢复与目录扫描共用后台回填；每帧有界合入，避免大列表阻塞绘制。
+        app.drain_metadata_backfill(64);
 
         // Gapless 无缝切曲：解码线程已切到预载曲目，只发 track_switched 不发
         // finished。前端只更新 UI 状态（索引/元数据/进度基准），不重发 Play。
@@ -344,11 +351,12 @@ fn run(
             app.consecutive_failures = 0;
             // ReplayGain：无缝切曲也缓存旧曲测量结果；必须先于
             // advance_ui_on_gapless（那会把 current_path 换成新曲）。
-            if let Some(db) = app.engine.as_ref().and_then(|e| e.take_measured_gain_db()) {
-                if let Some(path) = app.current_path.clone() {
-                    app.replay_gain_cache.insert(path, db);
-                }
-            }
+            tuneux_mediax::cache_replay_gain_measurement(
+                app.engine.as_ref().and_then(|e| e.take_measured_gain_db()),
+                app.current_path.clone(),
+                app.current_item_is_cue(),
+                &mut app.replay_gain_cache,
+            );
             app.advance_ui_on_gapless(config);
         }
 
@@ -401,13 +409,25 @@ fn run(
         // 每 5 秒自动落盘一次：直接关窗口时最多丢最近 5 秒状态。
         if last_save.elapsed() >= Duration::from_secs(5) {
             app.save_playlist_to_state();
-            config::save_playlist_state(&app.playlist_state);
+            if let Some(message) = tuneux_commonx::non_utf8_save_message(
+                config::save_playlist_state(&app.playlist_state),
+                &app.i18n,
+                &mut non_utf8_save_warned,
+            ) {
+                app.flash_message(&message);
+            }
             config::save(config);
             last_save = std::time::Instant::now();
         }
     }
     // 退出前保存播放列表 + 进度，下次启动自动恢复。
     app.save_playlist_to_state();
-    config::save_playlist_state(&app.playlist_state);
+    if let Some(message) = tuneux_commonx::non_utf8_save_message(
+        config::save_playlist_state(&app.playlist_state),
+        &app.i18n,
+        &mut non_utf8_save_warned,
+    ) {
+        app.flash_message(&message);
+    }
     Ok(())
 }

@@ -1,7 +1,8 @@
 //! # WAV（RIFF）自研解码后端
 //!
 //! 自研 WAV 解码后端：接管 `.wav` 的解码路径。
-//! 纯 std 手写、零新增依赖、流式读文件（File + 游标，不整段入内存）。
+//! 纯 std 手写、零新增依赖、流式读取（经 [`MediaSource`] 取读取器，
+//! 不整段入内存）；路径 / unix 描述符 / 内存流三态同链路。
 //!
 //! 支持面：PCM 整型 8/16/24/32 位（8 位为无符号、其余有符号小端）+
 //! IEEE 浮点 32/64 位 + WAVE_FORMAT_EXTENSIBLE（样本 MSB 对齐，
@@ -13,11 +14,10 @@
 //! 标签取舍：WAV 的 LIST-INFO 标签探测仍走 symphonia（`probe_metadata`
 //! 不动，元数据零退化）；本模块只管解码与采样率直通探测。
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
+use super::source::{MediaSource, ReadSeek};
 
 /// 单次解码输出的最大帧数（与 WavPack 后端同口径）。
 const CHUNK_FRAMES: usize = 4096;
@@ -50,18 +50,17 @@ struct WavHeader {
     data_len: u64,
 }
 
-/// 按扩展名或 RIFF/WAVE 魔数判定 WAV 文件（魔数兜底改名文件）。
-pub(crate) fn is_wav_path(path: &Path) -> bool {
-    let by_ext = path
+/// 按扩展名或 RIFF/WAVE 魔数判定 WAV 源（魔数兜底改名文件）。
+pub(crate) fn is_wav_source(source: &MediaSource) -> bool {
+    let by_ext = source
         .extension()
-        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
     if by_ext {
         return true;
     }
     // 魔数兜底：「RIFF????WAVE」（12 字节）。
     let mut buf = [0u8; 12];
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = source.open() else {
         return false;
     };
     if f.read_exact(&mut buf).is_err() {
@@ -72,13 +71,13 @@ pub(crate) fn is_wav_path(path: &Path) -> bool {
 
 /// 轻量采样率探测（原生采样率直通用）：只解析到 fmt chunk。
 /// 失败返回 None，调用方按「不直通」降级处理，不影响播放。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
-    let mut file = File::open(path).ok()?;
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
+    let mut file = source.open().ok()?;
     parse_header(&mut file).ok().map(|h| h.sample_rate)
 }
 
-/// 从文件头解析 RIFF 结构，定位 fmt 与 data 两 chunk。
-fn parse_header(file: &mut File) -> Result<WavHeader, DecodeError> {
+/// 从流头解析 RIFF 结构，定位 fmt 与 data 两 chunk。
+fn parse_header(file: &mut impl ReadSeek) -> Result<WavHeader, DecodeError> {
     file.seek(SeekFrom::Start(0))?;
     let mut riff = [0u8; 12];
     file.read_exact(&mut riff)?;
@@ -238,7 +237,7 @@ fn convert_sample(format: SampleFormat, b: &[u8]) -> f32 {
 /// WAV 解码后端：流式读取 data chunk，按块产出交错 f32 样本。
 pub(crate) struct WavBackend {
     params: AudioParams,
-    file: File,
+    file: Box<dyn ReadSeek>,
     format: SampleFormat,
     channels: u16,
     block_align: u16,
@@ -251,10 +250,10 @@ pub(crate) struct WavBackend {
 }
 
 impl WavBackend {
-    /// 打开并解析 WAV 文件；不支持的编码形态返回
+    /// 打开媒体源并解析 WAV 头；不支持的编码形态返回
     /// [`DecodeError::Unsupported`]（供上层回退 symphonia）。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        let mut file = File::open(path).map_err(DecodeError::from)?;
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let mut file = source.open().map_err(DecodeError::from)?;
         let h = parse_header(&mut file)?;
         let total_frames = h.data_len / h.block_align as u64;
         let duration = Some(total_frames as f64 / f64::from(h.sample_rate));
@@ -353,6 +352,7 @@ impl DecoderBackend for WavBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -446,7 +446,7 @@ mod tests {
             data.extend_from_slice(&s.to_le_bytes());
         }
         let path = write_temp(&make_wav(1, 2, 44100, 16, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.params().sample_rate, Some(44100));
         assert_eq!(b.params().channels, Some(2));
         assert_eq!(b.params().bits_per_sample, Some(16));
@@ -467,7 +467,7 @@ mod tests {
     fn pcm8_unsigned_zero_center() {
         let data = vec![0u8, 128, 255];
         let path = write_temp(&make_wav(1, 1, 8000, 8, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out, vec![-1.0, 0.0, 127.0 / 128.0]);
         let _ = std::fs::remove_file(&path);
@@ -479,7 +479,7 @@ mod tests {
         // 0x800000（最小）与 0x7FFFFF（最大）。
         let data = vec![0x00u8, 0x00, 0x80, 0xFF, 0xFF, 0x7F];
         let path = write_temp(&make_wav(1, 1, 48000, 24, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out[0], -1.0);
         assert_eq!(out[1], 8_388_607.0 / 8_388_608.0);
@@ -493,7 +493,7 @@ mod tests {
         data.extend_from_slice(&i32::MIN.to_le_bytes());
         data.extend_from_slice(&i32::MAX.to_le_bytes());
         let path = write_temp(&make_wav(1, 1, 44100, 32, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out[0], -1.0);
         assert_eq!(out[1], 2_147_483_647.0 / 2_147_483_648.0);
@@ -503,7 +503,7 @@ mod tests {
         data.extend_from_slice(&0.5f32.to_le_bytes());
         data.extend_from_slice(&(-0.25f32).to_le_bytes());
         let path = write_temp(&make_wav(3, 1, 44100, 32, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out, vec![0.5, -0.25]);
         let _ = std::fs::remove_file(&path);
@@ -511,7 +511,7 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&0.75f64.to_le_bytes());
         let path = write_temp(&make_wav(3, 1, 44100, 64, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out, vec![0.75]);
         let _ = std::fs::remove_file(&path);
@@ -524,7 +524,7 @@ mod tests {
         let mut data = Vec::new();
         data.extend_from_slice(&0x4000_0000i32.to_le_bytes());
         let path = write_temp(&make_wav_extensible(1, 1, 44100, 32, 24, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out, vec![0.5]);
         let _ = std::fs::remove_file(&path);
@@ -535,20 +535,20 @@ mod tests {
     fn malformed_headers_rejected() {
         let path = write_temp(b"NOPE________");
         assert!(matches!(
-            WavBackend::open(&path),
+            WavBackend::open(&MediaSource::from_path(&path)),
             Err(DecodeError::Unsupported(_))
         ));
         let _ = std::fs::remove_file(&path);
 
         // 通道数 0。
         let path = write_temp(&make_wav(1, 0, 44100, 16, &[0, 0]));
-        assert!(WavBackend::open(&path).is_err());
+        assert!(WavBackend::open(&MediaSource::from_path(&path)).is_err());
         let _ = std::fs::remove_file(&path);
 
         // ADPCM（tag=2）：Unsupported（供 open_backend 回退）。
         let path = write_temp(&make_wav(2, 1, 44100, 4, &[0u8; 16]));
         assert!(matches!(
-            WavBackend::open(&path),
+            WavBackend::open(&MediaSource::from_path(&path)),
             Err(DecodeError::Unsupported(_))
         ));
         let _ = std::fs::remove_file(&path);
@@ -565,7 +565,7 @@ mod tests {
         bytes[33] = 0xFF;
         let path = write_temp(&bytes);
         assert!(matches!(
-            WavBackend::open(&path),
+            WavBackend::open(&MediaSource::from_path(&path)),
             Err(DecodeError::Decode(_))
         ));
         let _ = std::fs::remove_file(&path);
@@ -577,7 +577,7 @@ mod tests {
         let mut bytes = make_wav(1, 1, 8000, 16, &[0x34, 0x12, 0x78, 0x56]);
         bytes.truncate(bytes.len() - 1); // 砍掉最后 1 字节 → 末帧残缺
         let path = write_temp(&bytes);
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         // 只剩 1 个完整帧（2 字节）。
         assert_eq!(out.len(), 1);
@@ -594,7 +594,7 @@ mod tests {
             data.extend_from_slice(&(i * 1000).to_le_bytes());
         }
         let path = write_temp(&make_wav(1, 1, 10, 16, &data));
-        let mut b = WavBackend::open(&path).expect("应能打开");
+        let mut b = WavBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // seek 0.55s → 帧 5（向下取整）。
         b.seek(0.55).expect("seek 应成功");
         let out = decode_all(&mut b);
@@ -613,8 +613,11 @@ mod tests {
     #[test]
     fn probe_and_path_detection() {
         let path = write_temp(&make_wav(1, 2, 48000, 16, &[0, 0]));
-        assert_eq!(probe_sample_rate(&path), Some(48000));
-        assert!(is_wav_path(&path));
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            Some(48000)
+        );
+        assert!(is_wav_source(&MediaSource::from_path(&path)));
         // 魔数兜底：无 .wav 扩展名的同名文件。
         let bytes = make_wav(1, 1, 44100, 16, &[0, 0]);
         let seq = TEMP_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
@@ -623,9 +626,48 @@ mod tests {
         let mut f = File::create(&noext).expect("建");
         f.write_all(&bytes).expect("写");
         drop(f);
-        assert!(is_wav_path(&noext));
+        assert!(is_wav_source(&MediaSource::from_path(&noext)));
+        // 内存态魔数兜底同口径：hint 无扩展名也能按内容识别。
+        assert!(is_wav_source(&MediaSource::from_memory(bytes, "noext")));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&noext);
+    }
+
+    /// 媒体源一致性：Path 与 Memory（同字节）全量解码 PCM 逐位一致、
+    /// 采样率探测一致——抽象层不引入失真（哈希对拍 + 逐样本对拍）。
+    #[test]
+    fn path_and_memory_decode_identical() {
+        use std::hash::Hasher;
+        fn hash_of(samples: &[f32]) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for s in samples {
+                h.write_u32(s.to_bits());
+            }
+            h.finish()
+        }
+        let raw: Vec<i16> = (0..3000)
+            .map(|i| ((i * 104729) % 65536 - 32768) as i16)
+            .collect();
+        let mut data = Vec::new();
+        for s in &raw {
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        let bytes = make_wav(1, 2, 44100, 16, &data);
+        let path = write_temp(&bytes);
+
+        let mut from_path = WavBackend::open(&MediaSource::from_path(&path)).expect("路径打开");
+        let mut from_mem = WavBackend::open(&MediaSource::from_memory(bytes.clone(), "same.wav"))
+            .expect("内存打开");
+        let a = decode_all(&mut from_path);
+        let b = decode_all(&mut from_mem);
+        assert!(!a.is_empty());
+        assert_eq!(hash_of(&a), hash_of(&b), "PCM 哈希应一致");
+        assert_eq!(a, b, "PCM 应逐样本一致");
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            probe_sample_rate(&MediaSource::from_memory(bytes, "same.wav"))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 与 symphonia 对拍：同一文件两后端全量解码，逐样本位级一致。
@@ -642,9 +684,10 @@ mod tests {
         }
         let path = write_temp(&make_wav(1, 2, 44100, 16, &data));
 
-        let mut mine = WavBackend::open(&path).expect("自研应打开");
+        let mut mine = WavBackend::open(&MediaSource::from_path(&path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(&path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(&path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {
@@ -667,9 +710,10 @@ mod tests {
             data.extend_from_slice(&s.to_le_bytes()[0..3]);
         }
         let path = write_temp(&make_wav(1, 1, 48000, 24, &data));
-        let mut mine = WavBackend::open(&path).expect("自研应打开");
+        let mut mine = WavBackend::open(&MediaSource::from_path(&path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(&path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(&path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {
@@ -693,11 +737,19 @@ mod tests {
             .join("../../../测试音频/test_tone.wav");
         let path = fixture.as_path();
         assert!(path.exists(), "缺少测试夹具 test_tone.wav");
-        assert!(is_wav_path(path), "夹具应被识别为 WAV");
-        assert_eq!(probe_sample_rate(path), Some(44100), "夹具采样率 44100");
-        let mut mine = WavBackend::open(path).expect("自研应打开");
+        assert!(
+            is_wav_source(&MediaSource::from_path(path)),
+            "夹具应被识别为 WAV"
+        );
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(path)),
+            Some(44100),
+            "夹具采样率 44100"
+        );
+        let mut mine = WavBackend::open(&MediaSource::from_path(path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {

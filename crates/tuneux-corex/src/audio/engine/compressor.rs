@@ -10,12 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// 阈值范围（dB）。
 pub const COMP_THRESHOLD_MIN_DB: f32 = -60.0;
+/// 阈值上限（dB）。
 pub const COMP_THRESHOLD_MAX_DB: f32 = 0.0;
 /// 压缩比范围（1 = 不压缩）。
 pub const COMP_RATIO_MIN: f32 = 1.0;
+/// 压缩比上限。
 pub const COMP_RATIO_MAX: f32 = 20.0;
+/// 启动时间范围（ms）。
+pub const COMP_ATTACK_MIN_MS: f32 = 0.1;
+/// 启动时间上限（ms）。
+pub const COMP_ATTACK_MAX_MS: f32 = 1000.0;
+/// 释放时间范围（ms）。
+pub const COMP_RELEASE_MIN_MS: f32 = 1.0;
+/// 释放时间上限（ms）。
+pub const COMP_RELEASE_MAX_MS: f32 = 5000.0;
 /// 补偿增益范围（dB）。
 pub const COMP_MAKEUP_MIN_DB: f32 = -20.0;
+/// 补偿增益上限（dB）。
 pub const COMP_MAKEUP_MAX_DB: f32 = 20.0;
 /// 压缩器槽位数（v2 动态多槽位：最多 8 个压缩器叠加）。
 pub const COMP_SLOTS: usize = 8;
@@ -76,13 +87,13 @@ impl CompressorParams {
     pub fn ratio(&self) -> f32 {
         f32::from_bits(self.ratio.load(Ordering::Relaxed))
     }
-    /// 设置启动时间（ms），钳制 0.1..1000。非有限值拒绝并返回 false
-    ///（NaN 会让 `attack_coeff` 变 NaN，包络永久失活）。
+    /// 设置启动时间（ms），钳制到 `COMP_ATTACK_MIN_MS..=COMP_ATTACK_MAX_MS`。
+    /// 非有限值拒绝并返回 false（NaN 会让包络系数失效）。
     pub fn set_attack_ms(&self, ms: f32) -> bool {
         if !ms.is_finite() {
             return false;
         }
-        let v = ms.clamp(0.1, 1000.0);
+        let v = ms.clamp(COMP_ATTACK_MIN_MS, COMP_ATTACK_MAX_MS);
         self.attack_ms.store(v.to_bits(), Ordering::Relaxed);
         true
     }
@@ -90,12 +101,13 @@ impl CompressorParams {
     pub fn attack_ms(&self) -> f32 {
         f32::from_bits(self.attack_ms.load(Ordering::Relaxed))
     }
-    /// 设置释放时间（ms），钳制 1..5000。非有限值拒绝并返回 false。
+    /// 设置释放时间（ms），钳制到 `COMP_RELEASE_MIN_MS..=COMP_RELEASE_MAX_MS`。
+    /// 非有限值拒绝并返回 false。
     pub fn set_release_ms(&self, ms: f32) -> bool {
         if !ms.is_finite() {
             return false;
         }
-        let v = ms.clamp(1.0, 5000.0);
+        let v = ms.clamp(COMP_RELEASE_MIN_MS, COMP_RELEASE_MAX_MS);
         self.release_ms.store(v.to_bits(), Ordering::Relaxed);
         true
     }

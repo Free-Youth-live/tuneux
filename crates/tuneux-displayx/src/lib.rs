@@ -282,10 +282,87 @@ pub fn rng_next(state: &mut u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// 波形进度字符：能量值 → 八阶半块字符（▁▂▃▄▅▆▇█）。
+///
+/// 增益 1.8x + 底部钳制：安静段也有可见起伏（波形太矮不可辨）；
+/// 最低 ▂（0.15 钳底），最高 █。
+pub fn wave_char(v: f32) -> char {
+    let boosted = (v * 1.8).clamp(0.15, 1.0);
+    match (boosted * 7.0).round().clamp(0.0, 7.0) as u32 {
+        0 => '▁',
+        1 => '▂',
+        2 => '▃',
+        3 => '▄',
+        4 => '▅',
+        5 => '▆',
+        6 => '▇',
+        _ => '█',
+    }
+}
+
+/// 状态栏字符进度条：波形包络 + 播放位置指示。
+///
+/// - 位置格画 `●`（ratio∈(0,1) 时）；其余格按包络峰值归一化后取
+///   [`wave_char`]（包络做 min-max 归一——重度压缩的音乐峰值几乎恒定，
+///   拉伸到全区间保证可见起伏）；
+/// - 包络为空时退化为平坦基线 `▁`；`width=0` 返回空串。
+pub fn progress_chars(ratio: f64, width: usize, envelope: &[f32]) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let pos = (ratio.clamp(0.0, 1.0) * width as f64) as usize;
+    let pos = pos.min(width);
+    // 空包络：文档承诺退化为平坦基线 `▁`。此前 `n_env = len().max(1)` 后仍
+    // 索引 `envelope[env_idx]`，空切片必然越界 panic。
+    if envelope.is_empty() {
+        return (0..width)
+            .map(|i| {
+                if i == pos && ratio > 0.0 && ratio < 1.0 {
+                    '●'
+                } else {
+                    '▁'
+                }
+            })
+            .collect();
+    }
+    let n_env = envelope.len();
+    // min-max 归一：拉满 [0,1] 保证可见起伏。
+    let min_v = envelope.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max_v = envelope.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let range = (max_v - min_v).max(0.001);
+    let mut s = String::with_capacity(width);
+    for i in 0..width {
+        if i == pos && ratio > 0.0 && ratio < 1.0 {
+            s.push('●');
+        } else {
+            let env_idx = (i * n_env / width.max(1)).min(n_env - 1);
+            let norm = ((envelope[env_idx] - min_v) / range).clamp(0.0, 1.0);
+            s.push(wave_char(norm));
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    /// 空包络：按文档退化为平坦基线且不越界。
+    #[test]
+    fn progress_chars_empty_envelope_is_flat() {
+        let s = progress_chars(0.5, 8, &[]);
+        assert_eq!(s.chars().count(), 8);
+        assert_eq!(
+            s.chars().filter(|c| *c == '●').count(),
+            1,
+            "位置指示仍应出现"
+        );
+        assert!(
+            s.chars().filter(|c| *c == '▁').count() == 7,
+            "其余格应为平坦基线 ▁，实得：{s}"
+        );
+    }
 
     fn solid_style() -> SpectrumStyle {
         SpectrumStyle {

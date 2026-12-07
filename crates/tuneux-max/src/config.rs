@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use tuneux_commonx::atomic_write;
 use tuneux_commonx::config_status::{backup_corrupt_file, LoadStatus};
 use tuneux_commonx::keymap::parse_key_desc;
 use tuneux_commonx::{validate_keymap, LangTable};
@@ -33,8 +34,6 @@ pub struct Config {
     pub playback_medium: String,
     /// 界面语言（zh 内置；其它语言读 exe 同目录 locales/）。
     pub lang: String,
-    /// 界面主题：仅支持 `terminal`（终端原生）。
-    pub theme: String,
     /// 当前选中皮肤名（默认终端原生；持久化，启动 / 重载后按名恢复）。
     pub skin: String,
     /// 播放列表显示模式（默认按专辑分组；g 键切换，持久化）。
@@ -78,7 +77,6 @@ impl Default for Config {
             replay_gain: false,
             playback_medium: "none".to_string(),
             lang: "zh".to_string(),
-            theme: "terminal".to_string(),
             skin: "终端原生".to_string(),
             playlist_view: PlaylistView::ByAlbum,
             last_dir: None,
@@ -181,10 +179,7 @@ fn runtime_key_desc_supported(desc: &str) -> bool {
             _ => return false,
         }
     }
-    if shift && !(base.len() == 1 && base.chars().all(|c| c.is_ascii_alphabetic())) {
-        return false;
-    }
-    true
+    !shift || (base.len() == 1 && base.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// 保存配置（失败静默，不阻塞退出）。
@@ -206,7 +201,7 @@ fn save_to_if_unlocked(
 /// 保存配置到指定路径。
 fn save_to(path: &Path, cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let text = toml::to_string_pretty(cfg)?;
-    atomic_write(path, &text)
+    Ok(atomic_write(path, &text)?)
 }
 
 /// 加载播放状态并报告损坏状态，供启动界面提示。
@@ -229,22 +224,58 @@ fn load_state_from(path: &Path, locked: &AtomicBool) -> (PlaylistState, LoadStat
     }
 }
 
-/// 保存播放状态（失败静默）。
-pub fn save_state(state: &PlaylistState) {
+/// 保存播放状态，返回因非 UTF-8 路径跳过的条数。
+/// 单个无法文本化的路径不再导致整份列表、断点与响度记录全部保存失败。
+pub fn save_state(state: &PlaylistState) -> Result<usize, Box<dyn std::error::Error>> {
     let path = state_path();
-    let _ = save_state_to_if_unlocked(&path, state, &PLAYLIST_SAVE_LOCKED);
+    save_state_to_if_unlocked(&path, state, &PLAYLIST_SAVE_LOCKED)
 }
 
 fn save_state_to_if_unlocked(
     path: &Path,
     state: &PlaylistState,
     locked: &AtomicBool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     if locked.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(0);
     }
-    let text = toml::to_string_pretty(state)?;
-    atomic_write(path, &text)
+    let mut clean = state.clone();
+    let mut skipped = 0;
+    for list in &mut clean.lists {
+        let original = list.items.len();
+        list.items.retain(|item| item.path.to_str().is_some());
+        skipped += original - list.items.len();
+        let current = std::mem::take(&mut list.current);
+        list.current = current.filter(|path| {
+            let keep = path.to_str().is_some();
+            skipped += usize::from(!keep);
+            keep
+        });
+        if list.current.is_none() {
+            list.current_cue = None;
+        }
+    }
+    clean.current = clean.current.filter(|path| {
+        let keep = path.to_str().is_some();
+        skipped += usize::from(!keep);
+        keep
+    });
+    for paths in [&mut clean.positions, &mut clean.replay_gain] {
+        let original = paths.len();
+        paths.retain(|path, _| path.to_str().is_some());
+        skipped += original - paths.len();
+    }
+    let original_legacy = clean.items.len();
+    clean.items.retain(|item| item.path.to_str().is_some());
+    skipped += original_legacy - clean.items.len();
+    let original_bookmarks = clean.bookmarks.items.len();
+    clean
+        .bookmarks
+        .items
+        .retain(|bookmark| bookmark.path.to_str().is_some());
+    skipped += original_bookmarks - clean.bookmarks.items.len();
+    let text = toml::to_string_pretty(&clean)?;
+    Ok(atomic_write(path, &text).map(|_| skipped)?)
 }
 
 /// 中文锚表。
@@ -281,6 +312,7 @@ play.playing = "播放中"
 play.paused = "已暂停"
 play.stopped = "未播放"
 action.add = "加入列表"
+action.prev = "上一曲"
 action.clear = "清空列表"
 action.remove = "移除选中"
 ctx.add_play = "加入并播放"
@@ -293,6 +325,29 @@ msg.engine_error = "音频错误"
 msg.added = "已加入播放列表"
 msg.empty_selection = "没有选中项"
 msg.unknown_format = "未知格式"
+panel.status = "状态"
+status.playing = "[播]"
+status.stopped = "[停]"
+status.shuffle = "+随机"
+status.volume = "音量"
+metadata.unknown_title = "未知曲目"
+metadata.unknown_artist = "未知艺人"
+metadata.unknown_album = "未知专辑"
+metadata.artist_label = "歌手"
+metadata.album_label = "专辑"
+metadata.track_label = "曲目"
+repeat.off = "顺序"
+repeat.single = "单曲"
+repeat.list = "循环"
+msg.empty = "（未播放）"
+msg.scan_dir = "正在扫描目录"
+popup.properties = "属性"
+prop.codec = "编码"
+prop.duration = "时长"
+prop.path = "路径"
+prop.title = "标题"
+prop.artist = "表演者"
+prop.album = "专辑"
 msg.cue_invalid = "CUE 解析失败或音频文件缺失"
 msg.cue_skipped = "已跳过数据轨"
 msg.already_added = "已在播放列表中"
@@ -323,6 +378,19 @@ about.version = "版本"
 about.license = "开源许可：木兰宽松许可证，第 2 版（MulanPSL-2.0）"
 about.engine = "音频引擎：tuneux-corex"
 about.desc = "tuneux GUI 版：终端原生配色 + 原生窗口交互"
+menu.bookmark = "书签"
+menu.bm_add = "添加当前位置"
+menu.bm_list = "列表…"
+panel.bookmarks = "书签"
+msg.bm_hint = "Enter 跳转 · D/Delete 删除 · Esc 关闭"
+msg.bm_added = "书签已添加：{} @ {}s"
+msg.bm_updated = "书签已更新：{} @ {}s"
+msg.bm_deleted = "书签已删除：{}"
+msg.bm_jump = "已跳到书签：{}"
+msg.bm_empty = "暂无书签"
+msg.bm_no_file = "书签对应文件不存在"
+msg.bm_not_found = "书签或对应分轨未找到"
+msg.no_current = "没有当前曲目"
 common.close = "关闭"
 common.ok = "好"
 fbar.hint = "空格 播放/暂停 · ↑↓ 选择 · Enter 打开/播放 · Del 移除 · b 浏览器 · c 封面 · l 歌词 · v 频谱 · / 搜索 · : 命令 · Ctrl+Q 退出"
@@ -339,6 +407,8 @@ msg.media_keys_on = "已启用系统媒体键"
 msg.media_keys_off = "已关闭系统媒体键"
 msg.m3u_saved = "播放列表已保存"
 msg.m3u_loaded = "播放列表已载入"
+msg.load_fail = "载入失败"
+msg.m3u_empty = "M3U 中没有有效路径"
 msg.save_failed = "保存失败"
 msg.open_failed = "打开失败"
 menu.effects = "音效"
@@ -393,16 +463,6 @@ view.spectrum_full = "全屏"
         "#,
     )
 }
-/// 原子写：先写同目录临时文件再 rename，避免半截文件。
-fn atomic_write(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -411,7 +471,7 @@ mod tests {
     #[test]
     fn default_config_is_terminal_native() {
         let cfg = Config::default();
-        assert_eq!(cfg.theme, "terminal");
+        assert_eq!(cfg.skin, "终端原生");
         assert_eq!(cfg.lang, "zh");
         assert!((cfg.volume - 1.0).abs() < 1e-6);
     }
@@ -510,6 +570,36 @@ mod tests {
         assert!(dir.join("tuneux-max.toml.corrupt.bak").exists());
         assert!(dir.join("tuneux-max-playlist.toml.corrupt.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_state_skips_non_utf8_bookmarks() {
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"bad-\xff.mp3"))
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]))
+        };
+        let valid = PathBuf::from("valid.mp3");
+        let mut state = PlaylistState::default();
+        state.bookmarks.add(&invalid, None, 1.0, "invalid");
+        state.bookmarks.add(&valid, None, 2.0, "valid");
+        let path = std::env::temp_dir().join(format!(
+            "tuneux-max-bookmark-utf8-{}.toml",
+            std::process::id()
+        ));
+        let skipped = save_state_to_if_unlocked(&path, &state, &AtomicBool::new(false))
+            .expect("非 UTF-8 书签不得拖垮整份状态");
+        assert_eq!(skipped, 1);
+        let text = std::fs::read_to_string(&path).expect("读取保存结果");
+        let saved: PlaylistState = toml::from_str(&text).expect("保存结果应可解析");
+        assert_eq!(saved.bookmarks.items.len(), 1);
+        assert_eq!(saved.bookmarks.items[0].path, valid);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

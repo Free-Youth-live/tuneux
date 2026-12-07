@@ -1,7 +1,8 @@
 //! # FLAC 自研解码后端
 //!
 //! 自研 FLAC 解码后端：接管 `.flac` 的解码路径。
-//! 纯 std 手写、零新增依赖、流式逐帧解码（不整段入内存）。
+//! 纯 std 手写、零新增依赖、流式逐帧解码（经 [`MediaSource`] 取读取器，
+//! 不整段入内存）；路径 / unix 描述符 / 内存流三态同链路。
 //!
 //! 支持面（覆盖参考编码器全部产出形态）：
 //! - 元数据：STREAMINFO（必含）+ SEEKTABLE（可选，供快速 seek）；
@@ -20,11 +21,10 @@
 //! 注释在案）。严格 `fLaC` 魔数在偏移 0——带 ID3 前缀的文件返回
 //! [`DecodeError::Unsupported`]，由 `open_backend` 回退 symphonia。
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
+use super::source::{MediaSource, ReadSeek};
 
 /// 单次解码输出的最大帧数（与其他后端同口径）。
 const CHUNK_FRAMES: usize = 4096;
@@ -87,15 +87,15 @@ fn crc16_update(crc: u16, byte: u8) -> u16 {
 }
 
 // =============================================================================
-// 位读器（MSB 在前，直接基于 File；按字节消费记账维护帧级 CRC-8/16）
+// 位读器（MSB 在前，基于 ReadSeek 流；按字节消费记账维护帧级 CRC-8/16）
 // =============================================================================
 
-/// 流式位读器：每次从文件按需取字节填入 64 位缓冲，MSB 优先消费。
+/// 流式位读器：每次从流按需取字节填入 64 位缓冲，MSB 优先消费。
 /// 预读可能越出当前消费点，因此 CRC 不随取入更新，而随**消费**更新——
 /// 取入的字节进待消费队列，位数用尽才计入帧级 CRC（`fcrc8` / `fcrc16`，
 /// 每帧由 start_frame 清零，与 FLAC「CRC 只覆盖本帧」的语义对齐）。
 struct BitReader {
-    file: File,
+    file: Box<dyn ReadSeek>,
     /// 位缓冲（有效位在低位侧，共 `bits` 位）。
     buf: u64,
     bits: u32,
@@ -111,9 +111,9 @@ struct BitReader {
 }
 
 impl BitReader {
-    fn new(file: File, pos: u64) -> Self {
+    fn new(file: impl ReadSeek + 'static, pos: u64) -> Self {
         Self {
-            file,
+            file: Box::new(file),
             buf: 0,
             bits: 0,
             pos,
@@ -282,7 +282,7 @@ struct FlacMeta {
 }
 
 /// 解析 fLaC 头与元数据块链；返回首帧位置与 STREAMINFO。
-fn parse_metadata(file: &mut File) -> Result<FlacMeta, DecodeError> {
+fn parse_metadata(file: &mut impl ReadSeek) -> Result<FlacMeta, DecodeError> {
     file.seek(SeekFrom::Start(0))?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
@@ -437,10 +437,12 @@ const FAST_SEEK_SCAN_WINDOW: u64 = 16 * 1024 * 1024;
 /// 在 [floor, from) 内从后向前找帧头（同步码 + 帧头 CRC-8 双重校验），
 /// 返回「首样本 ≤ target 的最近一帧」的 (绝对偏移, 首样本)。
 ///
-/// 用独立文件句柄探测，不扰动主解码游标；候选点经 parse_frame_header
-/// 完整解析（含 CRC-8），假同步（帧数据里撞上 0xFFF8）几乎不可能通过。
+/// 经 `source.open()` 重开独立读取器探测，不扰动主解码游标（媒体源
+/// 可重复打开契约正好覆盖此需求，三态源通用）；候选点经
+/// parse_frame_header 完整解析（含 CRC-8），假同步（帧数据里撞上
+/// 0xFFF8）几乎不可能通过。
 fn scan_frame_start(
-    file: &std::fs::File,
+    source: &MediaSource,
     info: &StreamInfo,
     from: u64,
     floor: u64,
@@ -452,7 +454,7 @@ fn scan_frame_start(
     let mut hi = from; // 窗口上界（不含）
     while hi > floor {
         let lo = hi.saturating_sub(CHUNK).max(floor);
-        let mut probe = file.try_clone().ok()?;
+        let mut probe = source.open().ok()?;
         // 从 lo-1 读到 hi（含两端）：块内候选 [lo, hi)，左邻 1 字节
         // 供块底同步对配对；块顶字节的对在更高一块里已被覆盖。
         let want = (hi - lo + 1) as usize;
@@ -461,17 +463,15 @@ fn scan_frame_start(
         let n = probe.read(&mut chunk).ok()?;
         chunk.truncate(n);
         // chunk[i] 对应文件偏移 lo-1+i；候选 i ∈ [1, hi-lo]，即 [lo, hi)。
-        let top = (hi - lo) as usize;
+        // 文件截断或短读会缩小 chunk，循环上界必须同时受实际长度约束。
+        let top = (hi - lo).min(chunk.len().saturating_sub(1) as u64) as usize;
         for i in (1..=top).rev() {
             if chunk[i] != 0xFF || chunk.get(i + 1).is_none_or(|&b| b & 0xFE != 0xF8) {
                 continue;
             }
             let abs = lo - 1 + i as u64;
-            // 逐候选解析帧头（独立句柄；CRC-8 校验同步真实性）。
-            let mut pf = match file.try_clone() {
-                Ok(f) => f,
-                Err(_) => return None,
-            };
+            // 逐候选解析帧头（独立读取器；CRC-8 校验同步真实性）。
+            let mut pf = source.open().ok()?;
             pf.seek(SeekFrom::Start(abs)).ok()?;
             let mut br = BitReader::new(pf, abs);
             if let Ok(hdr) = parse_frame_header(&mut br, info) {
@@ -857,17 +857,16 @@ fn decode_frame(
 // 后端
 // =============================================================================
 
-/// 按扩展名或 fLaC 魔数判定 FLAC 文件。
-pub(crate) fn is_flac_path(path: &Path) -> bool {
-    let by_ext = path
+/// 按扩展名或 fLaC 魔数判定 FLAC 源。
+pub(crate) fn is_flac_source(source: &MediaSource) -> bool {
+    let by_ext = source
         .extension()
-        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
     if by_ext {
         return true;
     }
     let mut buf = [0u8; 4];
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = source.open() else {
         return false;
     };
     f.read_exact(&mut buf).is_ok() && &buf == b"fLaC"
@@ -875,8 +874,8 @@ pub(crate) fn is_flac_path(path: &Path) -> bool {
 
 /// 轻量采样率探测（原生采样率直通用）：只读 STREAMINFO。
 /// 失败返回 None，调用方按「不直通」降级处理。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
-    let mut file = File::open(path).ok()?;
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
+    let mut file = source.open().ok()?;
     parse_metadata(&mut file).ok().map(|m| m.info.sample_rate)
 }
 
@@ -884,6 +883,9 @@ pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
 pub(crate) struct FlacBackend {
     params: AudioParams,
     reader: BitReader,
+    /// 媒体源克隆：快速 seek 的帧头扫描经它重开独立读取器
+    ///（不扰动主解码游标；三态源通用）。
+    source: MediaSource,
     info: StreamInfo,
     first_frame_offset: u64,
     seek_table: Option<Vec<SeekPoint>>,
@@ -898,10 +900,25 @@ pub(crate) struct FlacBackend {
 }
 
 impl FlacBackend {
-    /// 打开并解析 FLAC 文件；结构性问题返回错误。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        let mut file = File::open(path).map_err(DecodeError::from)?;
+    /// 打开媒体源并解析 FLAC 头；结构性问题返回错误。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let mut file = source.open().map_err(DecodeError::from)?;
         let meta = parse_metadata(&mut file)?;
+        // 部分编码器会在元数据与音频帧之间写入额外填充。元数据末尾不一定是
+        // 同步头，先验证；无效时向后寻找首个通过帧头 CRC-8 的真实帧。
+        let mut first_frame_offset = meta.first_frame_offset;
+        let data_end = file.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
+        let mut probe = source.open().map_err(DecodeError::from)?;
+        probe.seek(std::io::SeekFrom::Start(first_frame_offset))?;
+        let mut header_reader = BitReader::new(probe, first_frame_offset);
+        if parse_frame_header(&mut header_reader, &meta.info).is_err() {
+            let scan_from = (meta.first_frame_offset + 64 * 1024).min(data_end.saturating_sub(1));
+            if let Some((offset, _)) =
+                scan_frame_start(source, &meta.info, scan_from, meta.first_frame_offset, 0)
+            {
+                first_frame_offset = offset;
+            }
+        }
         let duration = if meta.info.total_samples > 0 {
             Some(meta.info.total_samples as f64 / f64::from(meta.info.sample_rate))
         } else {
@@ -916,15 +933,15 @@ impl FlacBackend {
             duration,
         );
         let scale = (1u64 << (meta.info.bits_per_sample - 1)) as f32;
-        let data_end = file.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
         // seek(End) 后文件指针在 EOF，必须归位到首帧偏移——BitReader 的
         // fill_byte 直接读文件，指针在 EOF 时首次读取返回 0 字节（全静音）。
         use std::io::Seek;
-        file.seek(std::io::SeekFrom::Start(meta.first_frame_offset))?;
-        let reader = BitReader::new(file, meta.first_frame_offset);
+        file.seek(std::io::SeekFrom::Start(first_frame_offset))?;
+        let reader = BitReader::new(file, first_frame_offset);
         Ok(Self {
             params,
             reader,
+            source: source.clone(),
             info: StreamInfo {
                 sample_rate: meta.info.sample_rate,
                 channels: meta.info.channels,
@@ -932,7 +949,7 @@ impl FlacBackend {
                 total_samples: meta.info.total_samples,
                 max_blocksize: meta.info.max_blocksize,
             },
-            first_frame_offset: meta.first_frame_offset,
+            first_frame_offset,
             seek_table: meta.seek_table,
             pending: std::collections::VecDeque::new(),
             data_end_offset: data_end,
@@ -961,7 +978,7 @@ impl FlacBackend {
         // 估位偏晚一点更常见（标签区不计入平均码率），先右探半帧再回扫。
         let from = (est + 64 * 1024).min(self.data_end_offset.saturating_sub(1));
         let floor = first.max(from.saturating_sub(FAST_SEEK_SCAN_WINDOW));
-        scan_frame_start(&self.reader.file, &self.info, from, floor, target)
+        scan_frame_start(&self.source, &self.info, from, floor, target)
     }
 
     /// 解码一帧并入行缓冲；返回本帧样本数（0 = 流尾）。
@@ -1113,6 +1130,7 @@ impl DecoderBackend for FlacBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write as IoWrite;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -1454,7 +1472,7 @@ mod tests {
         let bytes = make_flac(44100, 2, 16, 8, 8, &[frame], None);
         let _ = total;
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.params().sample_rate, Some(44100));
         assert_eq!(b.params().channels, Some(2));
         assert_eq!(b.params().bits_per_sample, Some(16));
@@ -1473,7 +1491,23 @@ mod tests {
         let frame = encode_frame(0, 16, 0, 16, vec![Sub::Constant(-1000)]);
         let bytes = make_flac(8000, 1, 16, 16, 16, &[frame], None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
+        let out = decode_all(&mut b);
+        expect_samples(&out, &[-1000; 16], 16);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 元数据与首帧之间的额外填充必须跳过，不能从元数据末尾误解码。
+    #[test]
+    fn metadata_padding_skips_to_first_frame() {
+        let frame = encode_frame(0, 16, 0, 16, vec![Sub::Constant(-1000)]);
+        let frame_len = frame.len();
+        let mut bytes = make_flac(8000, 1, 16, 16, 16, &[frame], None);
+        let metadata_end = bytes.len() - frame_len;
+        bytes.splice(metadata_end..metadata_end, vec![0xA5; 136]);
+        let path = write_temp(&bytes);
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能跳过填充并打开");
+        assert_eq!(b.first_frame_offset, (metadata_end + 136) as u64);
         let out = decode_all(&mut b);
         expect_samples(&out, &[-1000; 16], 16);
         let _ = std::fs::remove_file(&path);
@@ -1504,7 +1538,7 @@ mod tests {
             );
             let bytes = make_flac(44100, 1, 16, 32, 32, &[frame], None);
             let path = write_temp(&bytes);
-            let mut b = FlacBackend::open(&path).expect("应能打开");
+            let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
             let out = decode_all(&mut b);
             expect_samples(&out, &s, 16);
             let _ = std::fs::remove_file(&path);
@@ -1518,7 +1552,7 @@ mod tests {
         let frame = encode_frame(0, 4, 0, 24, vec![Sub::Verbatim(s.clone())]);
         let bytes = make_flac(48000, 1, 24, 4, 4, &[frame], None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.params().bits_per_sample, Some(24));
         let out = decode_all(&mut b);
         expect_samples(&out, &s, 24);
@@ -1611,7 +1645,7 @@ mod tests {
         let total = (frames_n as u64) * u64::from(block);
         let bytes = make_flac(sr, 1, 16, total, block as u16, &frames, None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert!(b.seek_table.is_none(), "夹具应无 SEEKTABLE");
 
         // 目标 = 第 30 帧正中（样本 7808）。
@@ -1639,7 +1673,7 @@ mod tests {
         let total = 192 + 256 * 2;
         let bytes = make_flac(sr, 1, 16, total, 256, &frames, None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // 目标 300 落在帧 1（[192, 448)）。
         let got = b.seek(300.0 / f64::from(sr)).expect("seek 应成功");
         assert_eq!(got, 300.0 / f64::from(sr));
@@ -1669,7 +1703,7 @@ mod tests {
         let total = 64 * u64::from(block);
         let bytes = make_flac(sr, 1, 16, total, block as u16, &frames, None);
         let path = write_temp(&bytes);
-        let b = FlacBackend::open(&path).expect("应能打开");
+        let b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let target = 30 * u64::from(block) + 128;
         match b.fast_scan_point(target) {
             Some((abs, sample)) => {
@@ -1695,7 +1729,7 @@ mod tests {
         let pts = vec![(4 * u64::from(block), off4)];
         let bytes = make_flac(sr, 1, 16, total, block as u16, &frames, Some(pts));
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert!(b.seek_table.is_some());
         let want = 5 * u64::from(block) + 31;
         let got = b.seek(want as f64 / f64::from(sr)).expect("seek 应成功");
@@ -1729,7 +1763,7 @@ mod tests {
         // STREAMINFO 声明 max_blocksize=0（畸形），帧本身仍是 256 样本。
         let bytes = make_flac(sr, 1, 16, total, 0, &frames, None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.info.max_blocksize, 0, "夹具应为畸形 STREAMINFO");
         let want_sample = 30 * u64::from(block) + 128;
         assert_eq!(
@@ -1773,12 +1807,12 @@ mod tests {
         let path = write_temp(&bytes);
         let target = 30 * u64::from(block) + 128;
 
-        let mut fast = FlacBackend::open(&path).expect("应能打开");
+        let mut fast = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         fast.seek(target as f64 / f64::from(sr))
             .expect("快速 seek 应成功");
         let fast_samples = decode_n(&mut fast, 300);
 
-        let mut linear = FlacBackend::open(&path).expect("应能打开");
+        let mut linear = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // 强制线性回退：max_blocksize=0 让快速路径守卫返回 None。
         linear.info.max_blocksize = 0;
         linear
@@ -1794,6 +1828,39 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// 真实 FLAC 全量解码探针：覆盖外部编码器、SEEKTABLE 与元数据块组合。
+    /// 以实际错误失败，不能像播放器的容错测试一样截断后静默通过。
+    #[test]
+    #[ignore = "手动探针：需 TUNEUX_FLAC_PROBE 指向真实 FLAC（会读盘）"]
+    fn real_path_full_decode() {
+        let path = match std::env::var("TUNEUX_FLAC_PROBE") {
+            Ok(p) => std::path::PathBuf::from(p),
+            Err(_) => return,
+        };
+        let mut reference =
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(&path))
+                .expect("symphonia 应能打开");
+        let mut reference_samples = 0usize;
+        while let Some(chunk) = reference.decode_next().expect("symphonia 必须完整解码") {
+            reference_samples += chunk.len();
+        }
+        assert!(reference_samples > 0, "symphonia 不应只有空输出");
+
+        let mut backend = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
+        let mut samples = 0usize;
+        loop {
+            match backend.decode_next() {
+                Ok(Some(chunk)) => samples += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!(
+                    "真实 FLAC 解码失败：{e}，first={}，reader.pos={}，samples={samples}",
+                    backend.first_frame_offset, backend.reader.pos
+                ),
+            }
+        }
+        assert!(samples > 0, "真实 FLAC 不应只有空输出");
+    }
+
     /// 真实高解析流探针（手动）：`TUNEUX_FLAC_PROBE=<路径> cargo test
     /// fast_seek_real_probe -- --ignored --nocapture`。无 SEEKTABLE 的
     /// 96kHz/24bit 流 seek 88 秒应远快于线性解码（断言 < 2s），并与
@@ -1805,7 +1872,7 @@ mod tests {
             Ok(p) => std::path::PathBuf::from(p),
             Err(_) => return,
         };
-        let mut fast = FlacBackend::open(&path).expect("应能打开");
+        let mut fast = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert!(fast.seek_table.is_none(), "该探针针对无 SEEKTABLE 流");
         let t0 = std::time::Instant::now();
         let got = fast.seek(88.0).expect("seek 应成功");
@@ -1817,7 +1884,7 @@ mod tests {
         // 落点对拍：强制线性回退（max_blocksize=0 让快速路径守卫返回 None），
         // 从同一位置取同样窗口逐样本比较。线性回退会真的解码到 88 秒，
         // 耗时约十余秒，属手动探针可接受成本。
-        let mut linear = FlacBackend::open(&path).expect("应能打开");
+        let mut linear = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         linear.info.max_blocksize = 0;
         let t1 = std::time::Instant::now();
         linear.seek(88.0).expect("线性 seek 应成功");
@@ -1845,7 +1912,7 @@ mod tests {
         );
         let bytes = make_flac(44100, 2, 16, 8, 8, &[frame], None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         let interleaved: Vec<i64> = l.iter().zip(r.iter()).flat_map(|(a, b)| [*a, *b]).collect();
         expect_samples(&out, &interleaved, 16);
@@ -1862,7 +1929,7 @@ mod tests {
         let frame = encode_frame(0, 8, 10, 16, vec![Sub::Verbatim(mid), Sub::Verbatim(side)]);
         let bytes = make_flac(44100, 2, 16, 8, 8, &[frame], None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         let interleaved: Vec<i64> = l.iter().zip(r.iter()).flat_map(|(a, b)| [*a, *b]).collect();
         expect_samples(&out, &interleaved, 16);
@@ -1890,9 +1957,10 @@ mod tests {
         );
         let bytes = make_flac(44100, 2, 16, 64, 64, &[frame], None);
         let path = write_temp(&bytes);
-        let mut mine = FlacBackend::open(&path).expect("自研应打开");
+        let mut mine = FlacBackend::open(&MediaSource::from_path(&path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(&path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(&path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {
@@ -1918,7 +1986,7 @@ mod tests {
         let bytes = make_flac(64, 1, 16, 64, 16, &frames, Some(vec![(0, 0), (32, off2)]));
         let _ = header_len;
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // seek 0.5s（采样率 64 → 目标样本 32）→ 帧 2 起点；其后帧 3 继续播。
         b.seek(0.5).expect("seek 应成功");
         let out = decode_all(&mut b);
@@ -1941,7 +2009,7 @@ mod tests {
         ];
         let bytes = make_flac(32, 1, 16, 32, 16, &frames, None);
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // seek 0.75s（采样率 32 → 目标样本 24 = 帧 1 的第 8 个）。
         b.seek(0.75).expect("seek 应成功");
         let out = decode_all(&mut b);
@@ -1958,7 +2026,7 @@ mod tests {
         let idx = 4 + 38 + 5;
         bytes[idx] ^= 0xFF;
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let mut err = None;
         loop {
             match b.decode_next() {
@@ -1986,7 +2054,7 @@ mod tests {
         let idx = 4 + 38 + 2; // 帧头区
         bytes[idx] ^= 0x55;
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let mut err = None;
         loop {
             match b.decode_next() {
@@ -2016,7 +2084,7 @@ mod tests {
         let mut bytes = make_flac(8000, 1, 16, 32, 16, &frames, None);
         bytes.truncate(bytes.len() - 4); // 砍第二帧尾部
         let path = write_temp(&bytes);
-        let mut b = FlacBackend::open(&path).expect("应能打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         expect_samples(&out, &[11; 16], 16); // 只剩第一帧
         let _ = std::fs::remove_file(&path);
@@ -2033,11 +2101,11 @@ mod tests {
         f.write_all(b"NOPE________").expect("写");
         drop(f);
         assert!(matches!(
-            FlacBackend::open(&path),
+            FlacBackend::open(&MediaSource::from_path(&path)),
             Err(DecodeError::Unsupported(_))
         ));
-        assert_eq!(probe_sample_rate(&path), None);
-        assert!(!is_flac_path(&path));
+        assert_eq!(probe_sample_rate(&MediaSource::from_path(&path)), None);
+        assert!(!is_flac_source(&MediaSource::from_path(&path)));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2047,8 +2115,11 @@ mod tests {
         let frame = encode_frame(0, 8, 0, 16, vec![Sub::Constant(1)]);
         let bytes = make_flac(48000, 1, 16, 8, 8, &[frame], None);
         let path = write_temp(&bytes);
-        assert_eq!(probe_sample_rate(&path), Some(48000));
-        assert!(is_flac_path(&path));
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            Some(48000)
+        );
+        assert!(is_flac_source(&MediaSource::from_path(&path)));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2063,11 +2134,18 @@ mod tests {
             .join("../../../测试音频/山丘/01 山丘_EM.flac");
         let path = fixture.as_path();
         assert!(path.exists(), "缺少测试夹具 山丘 flac");
-        assert!(is_flac_path(path), "夹具应被识别为 FLAC");
-        assert!(probe_sample_rate(path).is_some(), "夹具应能读出采样率");
-        let mut mine = FlacBackend::open(path).expect("自研应打开");
+        assert!(
+            is_flac_source(&MediaSource::from_path(path)),
+            "夹具应被识别为 FLAC"
+        );
+        assert!(
+            probe_sample_rate(&MediaSource::from_path(path)).is_some(),
+            "夹具应能读出采样率"
+        );
+        let mut mine = FlacBackend::open(&MediaSource::from_path(path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {
@@ -2098,9 +2176,10 @@ mod tests {
             .join("../../../测试音频/生命中的精灵/生命中的精灵 - 李宗盛.flac");
         let path = fixture.as_path();
         assert!(path.exists(), "缺少测试夹具 李宗盛 flac");
-        let mut mine = FlacBackend::open(path).expect("自研应打开");
+        let mut mine = FlacBackend::open(&MediaSource::from_path(path)).expect("自研应打开");
         let mut theirs =
-            super::super::decoder::SymphoniaBackend::open(path).expect("symphonia 应打开");
+            super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(path))
+                .expect("symphonia 应打开");
         let mine_out = decode_all(&mut mine);
         let mut theirs_out = Vec::new();
         while let Ok(Some(chunk)) = theirs.decode_next() {
@@ -2160,7 +2239,7 @@ mod tests {
         // 截去尾部 10 字节（破坏第二帧，元数据完整）。
         let truncated = &full[..full.len() - 10];
         let path = write_temp(truncated);
-        let mut b = FlacBackend::open(&path).expect("截断流仍应可打开");
+        let mut b = FlacBackend::open(&MediaSource::from_path(&path)).expect("截断流仍应可打开");
         // seek 越过截断点（0.3s ≈ 13230 样本 > 第一帧 8 样本）：
         // 回退线性解码遇截断应容忍，并返回实际到达位置，而非请求秒数。
         let actual = b.seek(0.3).expect("截断流上的 seek 不应失败");
@@ -2169,5 +2248,98 @@ mod tests {
             "应返回截断前的实际落点，而非请求秒数：{actual}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 媒体源一致性：Path 与 Memory（同字节）全量解码 PCM 哈希一致、
+    /// 逐样本一致——抽象层不引入失真。
+    #[test]
+    fn path_and_memory_decode_identical() {
+        use std::hash::Hasher;
+        fn hash_of(samples: &[f32]) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for s in samples {
+                h.write_u32(s.to_bits());
+            }
+            h.finish()
+        }
+        let l: Vec<i64> = (0..64).map(|i| (i * 7919) % 65536 - 32768).collect();
+        let r: Vec<i64> = (0..64).map(|i| -((i * 104729) % 65536 - 32768)).collect();
+        let frame = encode_frame(
+            0,
+            64,
+            1,
+            16,
+            vec![Sub::Verbatim(l.clone()), Sub::Verbatim(r.clone())],
+        );
+        let bytes = make_flac(44100, 2, 16, 64, 64, &[frame], None);
+        let path = write_temp(&bytes);
+
+        let mut from_path = FlacBackend::open(&MediaSource::from_path(&path)).expect("路径打开");
+        let mut from_mem = FlacBackend::open(&MediaSource::from_memory(bytes.clone(), "same.flac"))
+            .expect("内存打开");
+        let a = decode_all(&mut from_path);
+        let b = decode_all(&mut from_mem);
+        assert!(!a.is_empty());
+        assert_eq!(hash_of(&a), hash_of(&b), "PCM 哈希应一致");
+        assert_eq!(a, b, "PCM 应逐样本一致");
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            probe_sample_rate(&MediaSource::from_memory(bytes, "same.flac"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 媒体源一致性（快速 seek 链路）：无 SEEKTABLE 流的帧头扫描经
+    /// `source.open()` 重开独立读取器——Memory 态与 Path 态落点样本一致。
+    #[test]
+    fn memory_fast_seek_matches_path() {
+        let sr = 16000u32;
+        let block = 256u32;
+        let frames_n = 64usize;
+        let frames: Vec<Vec<u8>> = (0..frames_n)
+            .map(|k| {
+                encode_frame(
+                    k as u32,
+                    block,
+                    0,
+                    16,
+                    vec![Sub::Constant((k * 1000) as i64)],
+                )
+            })
+            .collect();
+        let total = (frames_n as u64) * u64::from(block);
+        let bytes = make_flac(sr, 1, 16, total, block as u16, &frames, None);
+        let path = write_temp(&bytes);
+        let target = 30 * u64::from(block) + 128;
+
+        let mut from_path = FlacBackend::open(&MediaSource::from_path(&path)).expect("路径打开");
+        from_path
+            .seek(target as f64 / f64::from(sr))
+            .expect("Path 快速 seek");
+        let a = decode_n(&mut from_path, 300);
+
+        let mut from_mem =
+            FlacBackend::open(&MediaSource::from_memory(bytes, "same.flac")).expect("内存打开");
+        from_mem
+            .seek(target as f64 / f64::from(sr))
+            .expect("Memory 快速 seek");
+        let b = decode_n(&mut from_mem, 300);
+
+        assert_eq!(a, b, "Memory 快速 seek 落点样本应与 Path 一致");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 回扫窗口超过文件实际长度时，短读只缩小候选范围，不得越界访问。
+    #[test]
+    fn frame_scan_short_read_is_bounded() {
+        let info = StreamInfo {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            total_samples: 0,
+            max_blocksize: 4096,
+        };
+        let source = MediaSource::from_memory(vec![0xFF; 64], "short.flac");
+        assert_eq!(scan_frame_start(&source, &info, 128, 1, 0), None);
     }
 }

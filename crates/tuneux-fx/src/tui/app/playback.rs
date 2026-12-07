@@ -103,13 +103,8 @@ impl App {
         // 记住切换前的路径：同一整轨文件的 CUE 分轨切换走文件内 Seek（不重开）。
         let prev_path = self.current_path.clone();
         let same_file = prev_path.as_ref() == Some(&path);
-        let prev_cover = same_file
-            .then(|| {
-                self.current_metadata
-                    .as_ref()
-                    .and_then(|md| md.cover.clone())
-            })
-            .flatten();
+        let prev_cover =
+            tuneux_mediax::metadata::preserved_cover(same_file, self.current_metadata.as_ref());
         self.current_metadata = Some(self.get_or_extract_metadata(&path));
         // CUE 分轨：标题/表演者优先取 .cue 内的曲目信息——与列表口径一致，
         // 状态栏与系统媒体面板显示分轨名而非整轨专辑名。
@@ -178,23 +173,24 @@ impl App {
                     None => engine.send(audio::AudioCmd::Play(path.clone())),
                 }
             }
-            // ReplayGain：查缓存应用整曲增益（dB → 线性；首次播放无缓存 = 1.0）。
-            // 所有切曲路径统一应用（含 CUE），避免沿用上一曲的残留增益。
-            let rg_gain = self
-                .replay_gain_cache
-                .get(&path)
-                .copied()
-                .map(|db| 10f64.powf(db / 20.0) as f32)
-                .unwrap_or(1.0);
+            // ReplayGain：普通文件复用缓存；CUE 分轨不读写整轨缓存，
+            // 防止分轨之间或分轨与整轨之间错误套用增益。
+            let rg_gain = tuneux_mediax::replay_gain_for_item(
+                &self.replay_gain_cache,
+                &path,
+                cue_override.is_some(),
+            );
             engine.set_replay_gain(rg_gain);
             // 预载下一曲（顺序播放的无缝衔接准备；CUE 分轨按区间预载——
             // 同文件相邻分轨无缝衔接）。
             let next = self.playlist.peek_next_item(config.repeat);
             engine.send(audio::AudioCmd::PreloadNext(next.map(preload_target_of)));
         }
-        // 旧曲滞留的测量增益归档（下次播放旧曲时直接复用，免重测）。
-        if let (Some(db), Some(old)) = (stale_gain, prev_path) {
-            self.replay_gain_cache.insert(old, db);
+        // 普通旧曲归档测量结果；CUE 分轨不写入整轨缓存。
+        if !old_is_cue {
+            if let (Some(db), Some(old)) = (stale_gain, prev_path) {
+                self.replay_gain_cache.insert(old, db);
+            }
         }
     }
 
@@ -272,17 +268,18 @@ impl App {
                         }
                         // 单曲循环无"下一曲"：显式取消残留预载。
                         engine.send(audio::AudioCmd::PreloadNext(None));
-                        // 同曲重复应用同一增益（幂等），切曲路径统一。
-                        let rg_gain = self
-                            .replay_gain_cache
-                            .get(&path)
-                            .copied()
-                            .map(|db| 10f64.powf(db / 20.0) as f32)
-                            .unwrap_or(1.0);
+                        // 普通曲目循环复用缓存；分轨不沿用整轨或其它分轨的测量值。
+                        let rg_gain = tuneux_mediax::replay_gain_for_item(
+                            &self.replay_gain_cache,
+                            &path,
+                            self.current_item_is_cue(),
+                        );
                         engine.set_replay_gain(rg_gain);
                     }
-                    if let Some(db) = stale_gain {
-                        self.replay_gain_cache.insert(path, db);
+                    if cue.is_none() {
+                        if let Some(db) = stale_gain {
+                            self.replay_gain_cache.insert(path, db);
+                        }
                     }
                 }
             }
@@ -344,14 +341,13 @@ impl App {
                 self.playlist.expand_album(&album);
             }
         }
-        // ReplayGain：无缝切到新曲，应用新曲增益（避免沿用上一曲残留增益）。
+        // 无缝切换同样遵守分轨缓存边界：CUE 不套用同文件其它分轨的测量值。
         if let Some(path) = &self.current_path {
-            let rg_gain = self
-                .replay_gain_cache
-                .get(path)
-                .copied()
-                .map(|db| 10f64.powf(db / 20.0) as f32)
-                .unwrap_or(1.0);
+            let rg_gain = tuneux_mediax::replay_gain_for_item(
+                &self.replay_gain_cache,
+                path,
+                self.current_item_is_cue(),
+            );
             if let Some(engine) = &self.engine {
                 engine.set_replay_gain(rg_gain);
             }
@@ -374,10 +370,17 @@ impl App {
         let cue = self.current_cue();
         if let Some(engine) = &self.engine {
             let is_playing = engine.is_playing();
-            // CUE 分轨的"结尾"是分轨 end_ms（非整轨时长），重播从分轨起点起。
+            // 无 end_ms 的末轨用「分轨起点 + 引擎区间时长」折算绝对终点：
+            // engine.duration() 是区间相对长度，与绝对坐标的 position() 量纲不同
+            //（基础版同函数已修此坑；误用相对时长会让「已到末尾」提前为真，
+            // 末轨按空格变从头重播而非暂停）。
+            let start = cue
+                .as_ref()
+                .map(|c| c.start_ms as f64 / 1000.0)
+                .unwrap_or(0.0);
             let end_secs = match cue.as_ref().and_then(|c| c.end_ms) {
                 Some(ms) => ms as f64 / 1000.0,
-                None => engine.duration(),
+                None => start + engine.duration(),
             };
             // 末尾态双判据：进度判定（有时长曲目）∪ 引擎末尾标志——
             // 无时长曲目（Opus 后端 duration=0；FFmpeg 探测失败亦无时长）
@@ -404,8 +407,10 @@ impl App {
                     if let Some(path) = &self.current_path {
                         engine.send(audio::AudioCmd::Play(path.clone()));
                     }
-                    if let (Some(db), Some(path)) = (stale_gain, self.current_path.clone()) {
-                        self.replay_gain_cache.insert(path, db);
+                    if !is_cue {
+                        if let (Some(db), Some(path)) = (stale_gain, self.current_path.clone()) {
+                            self.replay_gain_cache.insert(path, db);
+                        }
                     }
                 }
                 tuneux_mediax::PlaybackDecision::PlayRange {
@@ -420,8 +425,10 @@ impl App {
                             end_secs,
                         });
                     }
-                    if let (Some(db), Some(path)) = (stale_gain, self.current_path.clone()) {
-                        self.replay_gain_cache.insert(path, db);
+                    if !is_cue {
+                        if let (Some(db), Some(path)) = (stale_gain, self.current_path.clone()) {
+                            self.replay_gain_cache.insert(path, db);
+                        }
                     }
                 }
                 _ => {}

@@ -23,18 +23,20 @@ pub fn selectable_row(
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(rect, id, sense);
     let palette = Palette::current(ui.ctx());
-    let painter = ui.painter();
+    let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, 2.0, palette.sel_bg);
     } else if response.hovered() {
         painter.rect_filled(rect, 2.0, palette.fg.gamma_multiply(0.08));
     }
     let text_color = if selected { palette.sel_fg } else { palette.fg };
+    let font = egui::FontId::monospace(14.0);
+    let text = truncate_to_px(&painter, label, rect.width() - 12.0, &font);
     painter.text(
         rect.left_center() + egui::vec2(6.0, 0.0),
         egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::monospace(14.0),
+        text,
+        font,
         text_color,
     );
     response.widget_info(|| {
@@ -146,7 +148,12 @@ pub fn playlist_track_row(
 }
 
 /// 用 egui 布局引擎测量并截断到 `max_px` 像素内（尾部加省略号）。
-fn truncate_to_px(painter: &egui::Painter, s: &str, max_px: f32, font: &egui::FontId) -> String {
+pub fn truncate_to_px(
+    painter: &egui::Painter,
+    s: &str,
+    max_px: f32,
+    font: &egui::FontId,
+) -> String {
     if s.is_empty() || max_px <= 0.0 {
         return String::new();
     }
@@ -200,5 +207,21 @@ mod tests {
         let b = egui::Id::new(("playlist", 3));
         assert_eq!(a, b);
         assert_ne!(a, egui::Id::new(("playlist", 4)));
+    }
+
+    #[test]
+    fn long_label_is_truncated_within_pixel_budget() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.debug_painter();
+            let font = egui::FontId::monospace(14.0);
+            let source = "长文件名".repeat(40);
+            let full = painter.layout_no_wrap(source.clone(), font.clone(), egui::Color32::WHITE);
+            assert!(full.size().x > 96.0);
+            let truncated = truncate_to_px(&painter, &source, 96.0, &font);
+            assert!(truncated.ends_with('…'));
+            let measured = painter.layout_no_wrap(truncated, font, egui::Color32::WHITE);
+            assert!(measured.size().x <= 96.0);
+        });
     }
 }

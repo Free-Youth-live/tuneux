@@ -214,6 +214,11 @@ impl App {
         // 裁剪失效路径：断点与 ReplayGain 表按文件存在性清理（退出侧在
         // main.rs 同样裁剪一次，双向兜底强杀/崩溃场景）。
         playlist_state.prune_missing_files();
+        // 加载期清洗：历史上经单文件入口混入的非音频条目（封面图 / .nfo 等）
+        // 就地剔除，避免 5 秒持久化把脏条目继续落盘（与 max 同口径）。
+        playlist_state
+            .items
+            .retain(|item| tuneux_mediax::m3u::is_playlist_item_path(&item.path));
         // 文件损坏：走 UI 通道提示（此处已在 raw 模式，eprintln 会弄脏备用屏）；
         // 备份与停写锁已在加载函数内完成，本次会话不会覆写原文件。
         // 文案构造用 commonx 统一口径（备份成败两分支，含单元测试）。
@@ -367,10 +372,14 @@ impl App {
                 .and_then(|index| self.playlist.items().get(index))
                 .map(|item| item.path.clone())
         });
-        // 当前曲的 CUE 分轨号：恢复时定位上次播放的分轨（与 fx 同源）。
-        self.playlist_state.current_cue = self
-            .playlist
-            .current_index()
+        // 当前曲的 CUE 分轨号：若只选中但尚未播放，也保存选中项的分轨号，
+        // 避免下次启动把该分轨退化成整文件首轨。
+        let item_index = if self.current_path.is_some() {
+            self.playlist.current_index()
+        } else {
+            self.playlist.selected_track()
+        };
+        self.playlist_state.current_cue = item_index
             .and_then(|i| self.playlist.items().get(i))
             .and_then(|it| it.cue.as_ref())
             .map(|c| c.index);
@@ -1477,5 +1486,118 @@ mod tests {
         // 断开通道：排空安静返回 0
         drop(tx);
         assert_eq!(app.drain_restore_metadata(64), 0, "通道断开后排空返回 0");
+    }
+
+    #[test]
+    fn browser_m3u_add_enter_and_export_cover_media_files() {
+        let tmp = std::env::temp_dir().join(format!("tuneux_m3u_browser_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("song.mp3"), b"song").unwrap();
+        fs::write(tmp.join("movie.mkv"), b"video").unwrap();
+        fs::write(
+            tmp.join("list.m3u"),
+            b"#EXTM3U\nsong.mp3\nmovie.mkv\nmissing.mp3\nnested.m3u8\n",
+        )
+        .unwrap();
+        let mut config = Config {
+            last_dir: Some(tmp.clone()),
+            dedup_on_add: true,
+            ..Config::default()
+        };
+        let mut app = App::new(&config);
+        app.clear_playlist();
+        let index = app
+            .browser
+            .entries()
+            .iter()
+            .position(|entry| entry.name() == "list.m3u")
+            .expect("M3U 应出现在浏览器");
+        app.browser.select(index);
+        app.add_current_browser_to_playlist(&mut config);
+        assert_eq!(app.playlist.len(), 2, "a 应导入音频和视频两条路径");
+        app.add_current_browser_to_playlist(&mut config);
+        assert_eq!(app.playlist.len(), 2, "追加导入应按轨去重");
+
+        app.save_playlist_m3u();
+        let exported =
+            tuneux_mediax::m3u::read_paths(&tmp.join("playlist.m3u")).expect("导出文件应可回读");
+        assert_eq!(exported.len(), 2);
+
+        app.playlist.add(playlist::PlaylistItem {
+            path: tmp.join("old.mp3"),
+            album: None,
+            track_number: None,
+            cue: None,
+        });
+        app.browser.select(index);
+        app.handle_browser_enter(&mut config);
+        assert_eq!(app.playlist.len(), 2, "双击应替换为 M3U 内容");
+        assert!(app
+            .playlist
+            .items()
+            .iter()
+            .all(|item| item.path != tmp.join("old.mp3")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 载入失败或解析为空时不得清空原列表。
+    #[test]
+    fn replace_playlist_m3u_failure_keeps_existing_playlist() {
+        let tmp = std::env::temp_dir().join(format!("tuneux_m3u_keep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("song.mp3"), b"song").unwrap();
+        let mut config = Config::default();
+        let mut app = App::new(&config);
+        app.clear_playlist();
+        app.playlist.add(playlist::PlaylistItem {
+            path: tmp.join("song.mp3"),
+            album: None,
+            track_number: None,
+            cue: None,
+        });
+        let before = app.playlist.len();
+        app.replace_playlist_m3u(&tmp.join("missing.m3u"), &mut config);
+        assert_eq!(app.playlist.len(), before, "不存在的 M3U 不得清空原列表");
+        fs::write(tmp.join("empty.m3u"), b"#EXTM3U\n").unwrap();
+        app.replace_playlist_m3u(&tmp.join("empty.m3u"), &mut config);
+        assert_eq!(app.playlist.len(), before, "解析为空的 M3U 不得清空原列表");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 单文件入口守卫：非音频文件不得混入播放列表。
+    #[test]
+    fn single_file_add_rejects_non_audio() {
+        let tmp = std::env::temp_dir().join(format!("tuneux_add_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("song.mp3"), b"song").unwrap();
+        fs::write(tmp.join("cover.jpg"), b"img").unwrap();
+        let mut config = Config {
+            last_dir: Some(tmp.clone()),
+            ..Config::default()
+        };
+        let mut app = App::new(&config);
+        app.clear_playlist();
+        let jpg = app
+            .browser
+            .entries()
+            .iter()
+            .position(|entry| entry.name() == "cover.jpg")
+            .expect("封面图应在浏览器中显示（浏览器不过滤文件类型）");
+        app.browser.select(jpg);
+        app.add_current_browser_to_playlist(&mut config);
+        assert!(app.playlist.is_empty(), "非音频文件不得加入播放列表");
+        let mp3 = app
+            .browser
+            .entries()
+            .iter()
+            .position(|entry| entry.name() == "song.mp3")
+            .expect("音频应显示");
+        app.browser.select(mp3);
+        app.add_current_browser_to_playlist(&mut config);
+        assert_eq!(app.playlist.len(), 1, "音频应正常加入");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

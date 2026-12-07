@@ -16,12 +16,14 @@ pub mod cue;
 pub mod lyrics;
 pub mod m3u;
 pub mod metadata;
+pub mod metadata_pool;
 pub mod playback_decision;
 pub mod playlist;
 pub mod playlist_item;
 pub mod playlist_state;
 pub mod repeat;
 pub mod scan_pool;
+pub mod text_paths;
 pub mod time;
 
 pub use artwork::{decode as decode_cover, decode_thumb as decode_cover_thumb, CoverImage};
@@ -31,8 +33,9 @@ pub use cue::{
     parse_cue_sheet, CueExpansion, CueParseError, CueSheet, CueTrack,
 };
 pub use playback_decision::{
-    advance_failure_count, resume_secs, single_repeat_decision, toggle_decision, PlaybackDecision,
-    CONSECUTIVE_FAILURE_LIMIT,
+    advance_failure_count, cache_replay_gain_measurement, replay_gain_for_item,
+    replay_gain_measurement_to_cache, resume_secs, single_repeat_decision, toggle_decision,
+    PlaybackDecision, CONSECUTIVE_FAILURE_LIMIT,
 };
 pub use playlist::{PlaylistCore, PlaylistView, ShuffleMode, SplitMix64};
 pub use playlist_item::{
@@ -40,3 +43,4 @@ pub use playlist_item::{
 };
 pub use playlist_state::{PlaylistState, SavedList};
 pub use repeat::RepeatMode;
+pub use text_paths::retain_utf8_playlist_paths;

@@ -61,7 +61,7 @@ pub(super) fn draw_skin_picker(frame: &mut ratatui::Frame, area: Rect, app: &App
         } else {
             "  "
         };
-        let name = if i == crate::tui::app::BUILTIN_SKIN_INDEX {
+        let name = if i == crate::tui::app::builtin_skin_index(&app.skins) {
             app.i18n.t("skin.default_navy").into_owned().to_string()
         } else {
             crate::tui::app::skin_by_index(&app.skins, i)
@@ -142,7 +142,7 @@ pub(super) fn draw_about(
         app.i18n.t("panel.compressor"),
         mark(app.comp_plugin.is_some()),
         app.i18n.t("panel.skin"),
-        mark(app.skin.is_some())
+        mark(!app.skins.is_empty())
     );
 
     let mut lines: Vec<Line> = Vec::new();

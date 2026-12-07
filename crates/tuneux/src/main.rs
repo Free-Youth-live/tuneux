@@ -61,6 +61,8 @@ fn drain_media_key_events(
 /// 捕获任何错误打印到 stderr，并在退出前确保终端状态已恢复
 /// （避免退出后终端异常）。
 fn main() -> AppResult<()> {
+    // 启动时清理上次崩溃残留的本族临时件/探测件（程序目录与配置回退目录）。
+    tuneux_commonx::startup_cleanup("tuneux");
     let mut config = config::load();
 
     let terminal = init_terminal()?;
@@ -142,6 +144,7 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
     };
     // 上次自动保存时间：用于定期落盘，防止直接关窗口丢失状态。
     let mut last_save = std::time::Instant::now();
+    let mut non_utf8_save_warned = false;
     // 上一帧时刻：用于计算帧间隔，驱动频谱峰值按秒衰减（帧率无关）。
     let mut last_frame = std::time::Instant::now();
     let mut scan_added = 0usize;
@@ -210,7 +213,7 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
             while drained < 64 {
                 match app.scan_pool.try_recv() {
                     Some(tuneux_mediax::scan_pool::ScanEvent::Items(batch)) => {
-                        let was_idle = app.current_path.is_none();
+                        let was_empty = app.playlist.is_empty();
                         drained += batch.len();
                         scan_added += if config.dedup_on_add {
                             app.playlist.add_many_dedup(batch)
@@ -219,9 +222,15 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
                             app.playlist.add_many(batch);
                             count
                         };
-                        if was_idle && app.playlist.current_index().is_none() {
-                            app.playlist.jump_to(0);
-                            app.handle_nav_outcome(playlist::NavOutcome::Switch(0), config, false);
+                        if was_empty && app.playlist.current_index().is_none() {
+                            if let Some(first) = app.playlist.display_order().first().copied() {
+                                app.playlist.jump_to(first);
+                                app.handle_nav_outcome(
+                                    playlist::NavOutcome::Switch(first),
+                                    config,
+                                    false,
+                                );
+                            }
                         }
                     }
                     Some(tuneux_mediax::scan_pool::ScanEvent::CueError { path, message }) => {
@@ -301,10 +310,12 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
             app.consecutive_failures = 0;
             // ReplayGain：无缝切曲也保存旧曲分析结果（引擎在切换时已写入）；
             // 经 cache_replay_gain 走 LRU 上限，防止增益表无界累积。
-            if let Some(db) = app.engine.as_ref().and_then(|e| e.take_measured_gain_db()) {
-                if let Some(path) = app.current_path.clone() {
-                    app.cache_replay_gain(path, db);
-                }
+            if let Some((path, db)) = tuneux_mediax::replay_gain_measurement_to_cache(
+                app.engine.as_ref().and_then(|e| e.take_measured_gain_db()),
+                app.current_path.clone(),
+                app.current_item_is_cue(),
+            ) {
+                app.cache_replay_gain(path, db);
             }
             app.advance_ui_on_gapless(config);
         }
@@ -312,10 +323,12 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
         // ReplayGain：曲目分析完成，把整曲增益缓存（下次播放该曲生效）
         if got_finished {
             app.consecutive_failures = 0;
-            if let Some(db) = app.engine.as_ref().and_then(|e| e.take_measured_gain_db()) {
-                if let Some(path) = app.current_path.clone() {
-                    app.cache_replay_gain(path, db);
-                }
+            if let Some((path, db)) = tuneux_mediax::replay_gain_measurement_to_cache(
+                app.engine.as_ref().and_then(|e| e.take_measured_gain_db()),
+                app.current_path.clone(),
+                app.current_item_is_cue(),
+            ) {
+                app.cache_replay_gain(path, db);
             }
         }
         if got_finished {
@@ -400,7 +413,13 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
         // 最多只丢最近 5 秒的状态，而非全部丢失。
         if last_save.elapsed() >= std::time::Duration::from_secs(5) {
             app.save_playlist_to_state();
-            config::save_playlist_state(&app.playlist_state);
+            if let Some(message) = tuneux_commonx::non_utf8_save_message(
+                config::save_playlist_state(&app.playlist_state),
+                &app.i18n,
+                &mut non_utf8_save_warned,
+            ) {
+                app.flash_message(&message);
+            }
             config::save(config);
             last_save = std::time::Instant::now();
         }
@@ -410,7 +429,13 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
     // 跨会话无界累积）；启动侧 App::new 同样裁剪一次，双向兜底强杀场景。
     app.playlist_state.prune_missing_files();
     app.save_playlist_to_state();
-    config::save_playlist_state(&app.playlist_state);
+    if let Some(message) = tuneux_commonx::non_utf8_save_message(
+        config::save_playlist_state(&app.playlist_state),
+        &app.i18n,
+        &mut non_utf8_save_warned,
+    ) {
+        app.flash_message(&message);
+    }
     Ok(())
 }
 

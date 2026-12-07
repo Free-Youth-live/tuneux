@@ -118,7 +118,32 @@ impl I18n {
     }
 }
 
-/// 构建 i18n 查询器：请求语言表（`locales/<lang>.txt`，exe 同目录）+ zh 兜底表。
+/// 语言目录查找顺序：exe 同目录优先；Cargo `target/` 构建布局再回退仓内目录。
+fn locale_dirs_from_exe(exe: &Path) -> Vec<std::path::PathBuf> {
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut dirs = vec![dir.join("locales")];
+    // target/debug、target/release、deps 与 build/<crate>/out 等 Cargo 布局。
+    // 只识别明确的 Cargo target 布局，不向上搜索安装目录，避免拾取无关语言表。
+    if let Some(repo_locales) = dir.ancestors().take(6).find_map(|ancestor| {
+        (ancestor.file_name().and_then(|name| name.to_str()) == Some("target"))
+            .then(|| ancestor.parent().map(|root| root.join("locales")))
+            .flatten()
+    }) {
+        dirs.push(repo_locales);
+    }
+    dirs
+}
+
+fn locale_dirs() -> Vec<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| locale_dirs_from_exe(&exe))
+        .unwrap_or_default()
+}
+
+/// 构建 i18n 查询器：请求语言表（`locales/<lang>.txt`）+ zh 兜底表。
 ///
 /// 机制归通用层（本函数），**文案归产品**——`zh_fallback` 由各产品作为「锚」
 /// 构造注入（`zh_table()` 留在产品 crate，由 key 完整性校验脚本守护）。`lang == "zh"` 或文件缺失时 primary 为空表，走 zh 兜底；绝不 panic。
@@ -132,55 +157,48 @@ pub fn build_i18n(lang: &str, zh_fallback: LangTable) -> I18n {
     let primary = if lang == "zh" || lang.is_empty() || !lang_valid {
         LangTable::default()
     } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| {
-                e.parent()
-                    .map(|d| d.join("locales").join(format!("{lang}.txt")))
-            })
-            .filter(|p| p.exists())
-            .and_then(|p| LangTable::load(&p))
+        locale_dirs()
+            .into_iter()
+            .find_map(|dir| LangTable::load(&dir.join(format!("{lang}.txt"))))
             .unwrap_or_default()
     };
     I18n::new(primary, zh_fallback)
 }
 
-/// 扫描可用语言：内置 zh + exe 同目录 locales/*.txt。
+/// 扫描可用语言：内置 zh + 各查找目录的 locales/*.txt。
 ///
 /// 返回 (lang_id, display_name) 列表，按字母排序（zh 始终第一）。
 /// display_name 取 .txt 首行 `# display: xxx` 注释；无注释时用文件名。
 pub fn scan_langs() -> Vec<(String, String)> {
     let mut out = vec![("zh".to_string(), "中文".to_string())];
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("locales").to_path_buf()));
-    let Some(dir) = dir else { return out };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return out;
-    };
     let mut langs: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str());
-        if ext != Some("txt") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+    for dir in locale_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if stem == "zh" {
-            continue; // zh 是内置，不重复列出
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext != Some("txt") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == "zh" || langs.iter().any(|(lang, _)| lang == stem) {
+                continue;
+            }
+            // 尝试读首行 # display: xxx 注释取显示名
+            let display = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find(|l| l.starts_with("# display:"))
+                        .map(|l| l.trim_start_matches("# display:").trim().to_string())
+                })
+                .unwrap_or_else(|| stem.to_string());
+            langs.push((stem.to_string(), display));
         }
-        // 尝试读首行 # display: xxx 注释取显示名
-        let display = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .find(|l| l.starts_with("# display:"))
-                    .map(|l| l.trim_start_matches("# display:").trim().to_string())
-            })
-            .unwrap_or_else(|| stem.to_string());
-        langs.push((stem.to_string(), display));
     }
     langs.sort();
     out.extend(langs);
@@ -243,5 +261,48 @@ mod tests {
             let i18n = build_i18n(lang, LangTable::parse("play = \"播放\"\n"));
             assert_eq!(i18n.t("play"), "播放", "lang={lang} 应回落 zh 兜底");
         }
+    }
+
+    #[test]
+    fn cargo_target_layout_offers_repo_locales_after_exe_dir() {
+        let exe = Path::new("repo")
+            .join("target")
+            .join("debug")
+            .join("deps")
+            .join("app-test.exe");
+        let dirs = locale_dirs_from_exe(&exe);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(
+            dirs[0],
+            Path::new("repo")
+                .join("target")
+                .join("debug")
+                .join("deps")
+                .join("locales")
+        );
+        assert_eq!(dirs[1], Path::new("repo").join("locales"));
+    }
+
+    #[test]
+    fn nested_cargo_build_layout_also_finds_repo_locales() {
+        let exe = Path::new("repo")
+            .join("target")
+            .join("debug")
+            .join("build")
+            .join("app")
+            .join("out")
+            .join("app-test.exe");
+        let dirs = locale_dirs_from_exe(&exe);
+        assert_eq!(dirs.last(), Some(&Path::new("repo").join("locales")));
+    }
+
+    #[test]
+    fn non_target_layout_does_not_search_ancestors() {
+        let exe = Path::new("opt").join("app").join("bin").join("app.exe");
+        let dirs = locale_dirs_from_exe(&exe);
+        assert_eq!(
+            dirs,
+            vec![Path::new("opt").join("app").join("bin").join("locales")]
+        );
     }
 }

@@ -1,0 +1,9 @@
+# 构建产物与生成文件不入仓：由 build-native.sh / Gradle 重建。
+build/
+.gradle/
+generated/
+app/build/
+app/.gradle/
+app/generated/
+app/src/main/jniLibs/
+local.properties

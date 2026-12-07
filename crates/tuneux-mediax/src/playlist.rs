@@ -337,7 +337,7 @@ impl PlaylistCore {
     }
 
     /// 设定随机模式（曲目袋式 / 真随机 / 专辑袋式 / 关）。
-    /// 切换即清空撤回历史（各模式的「已播」语义不同，跨模式历史无意义）。
+    /// 切换到任一开启的随机模式时清空撤回历史；关闭随机时保留原历史。
     pub fn set_shuffle_mode(&mut self, mode: ShuffleMode) {
         if self.shuffle == mode {
             return;

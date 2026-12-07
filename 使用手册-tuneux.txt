@@ -38,7 +38,8 @@ tuneux 是「不羁的青春（FreeYouth）」的纯离线命令行音乐播放�
 【Linux】
     chmod +x tuneux
     ./tuneux
-  需要 libasound2（多数发行版已预装）。
+  需要 libasound2（多数发行版已预装）。官方 x86_64 / ARM64 程序及随包
+  FFmpeg 均以 glibc 2.17 为兼容基线，不要求构建机上的新版 glibc。
   U 盘以 noexec 挂载时无法直接运行，请先复制到本地磁盘再 chmod +x。
 
 ────────────────────────────────────────────
@@ -94,6 +95,8 @@ tuneux 是「不羁的青春（FreeYouth）」的纯离线命令行音乐播放�
   a                   加入播放列表（文件或整个目录，目录按专辑-曲序排序）
   d                   删除选中的曲目
   x                   清空播放列表（按两次确认，第二次须在 5 秒内）
+  Ctrl+S              保存当前列表到浏览器当前目录的 playlist.m3u
+  Ctrl+O              从该文件载入并替换当前列表
   /                   搜索（浏览器按文件名递归搜索；播放列表按
                       曲名/歌手/专辑/路径）；Esc 退出搜索
 
@@ -117,6 +120,8 @@ tuneux 是「不羁的青春（FreeYouth）」的纯离线命令行音乐播放�
 - 按 b 键显示 / 隐藏左侧浏览器；Tab 在浏览器与播放列表间切换焦点。
 - ↑↓（或 k/j）移动选中项，Home/End 到顶/底，Enter 进入目录或播放文件，
   Backspace 返回上级目录。
+- 显示全部普通文件，不再按扩展名限制；音频、视频音轨或其它文件能否使用
+  由实际解码或专用导入逻辑决定，不支持时给出错误提示。
 - 按 / 进入搜索：递归搜索当前目录下所有子目录的文件名，输入关键字即时过滤，
   Esc 退出。目录很大时收集在后台进行，期间可继续输入，结果到达即生效。
 - Windows 下会跳过「隐藏 / 系统」属性目录（如 $RECYCLE.BIN、System Volume
@@ -127,12 +132,16 @@ tuneux 是「不羁的青春（FreeYouth）」的纯离线命令行音乐播放�
 
 六、播放列表
 
-- 按 a 键加入：选中文件则加入该文件；选中目录则递归加入目录下全部音乐文件
+- 按 a 键加入：选中文件则加入该文件；选中目录则递归加入目录下全部文件
   （含 CUE 分轨展开），并按「专辑 - 曲序」自动排序。
 - **CUE 分轨**：整轨音频旁放同名 `.cue` 自动展开分轨；也可直接选中 `.cue`
   文件（浏览器已列出）——按 cue 里的 FILE 引用定位音频（支持 `.bin` 光盘
   镜像，cue+bin 场景）；cue 中的数据轨（MODE1/MODE2 等非音频轨）自动跳过
   并提示条数；分轨播放按 INDEX 区间起止，终点由音频引擎判定（不多播不少播）。
+- **M3U / M3U8**：双击或 Enter 导入并替换当前列表；按 a 导入并追加，
+  按轨去重。相对路径按 M3U 所在目录解析，同名 CUE 自动展开，嵌套 M3U
+  和失效路径跳过。Ctrl+S 保存当前列表到浏览器当前目录的 playlist.m3u，
+  Ctrl+O 从该文件载入并替换当前列表。
 - 按 d 删除选中曲目；按 x 清空（两次确认，防止误触）。
 - 按 g 在「平铺」与「按专辑分组」间切换；分组视图下组头显示
   「专辑 - 歌手（N 首）（总时间）」，Enter 折叠 / 展开。
@@ -248,7 +257,8 @@ space / tab / enter / esc / backspace / up / down / left / right / home / end。
 - 合规说明：tuneux 在符合 FFmpeg 开源协议的前提下使用它——FFmpeg 是
   进程外独立组件（不链接其库），随包附带时为官方源码的未修改 LGPL
   构建，许可文本与版本登记见包内 ffmpeg/ 目录及 THIRD-PARTY-LICENSES.txt。
-- 组件获取：发布包随附时开箱即用；未随附时系统自装亦可：
+- 组件获取：六个平台的正式发行包均随附 FFmpeg，开箱即用；自行制作的
+  精简包或自行构建版本也可使用系统自装组件：
   Windows：winget install ffmpeg（或到 ffmpeg.org 下载解压后把 bin 加入 PATH）
   macOS：  brew install ffmpeg
   Linux：  Debian/Ubuntu：sudo apt install ffmpeg
@@ -312,8 +322,9 @@ space / tab / enter / esc / backspace / up / down / left / right / home / end。
                     vinyl_standard / vinyl_aged，旧短名 tape/vinyl 兼容）
   browser_ratio     浏览器与播放列表的列宽比例
   dedup_on_add      加入播放列表时去重
-  theme             配色主题（phosphor / classic / deepblue / terminal /
-                    blackwhite / graywhite / dimcolor，默认 phosphor）
+  theme             配色主题（按 t 键顺序共 8 套：terminal 终端原生（默认）/
+                    phosphor / classic / deepblue / navy / blackwhite /
+                    graywhite / dimcolor）
   media_keys_enabled 系统媒体键开关
   bar_style         频谱字符风格（matrix 默认 / blocks 块字符 / ascii 复古 /
                     hanzi 汉字柱，汉字为 2 列宽、横向分辨率减半）

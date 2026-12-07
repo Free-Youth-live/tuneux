@@ -1,15 +1,12 @@
 //! 文件浏览器的数据 / 导航内核。
 //!
-//! 提供目录浏览机制：列出目录内容、过滤音乐文件、递归收集、管理导航
+//! 提供目录浏览机制：列出全部普通文件、递归收集、管理导航
 //! 状态（当前目录、选中项、滚动偏移、搜索）。与任何 UI 呈现解耦——
 //! 渲染、unicode 列宽截断、异步通道与代次计数留在产品层；max 的 egui
 //! 文件浏览器直接复用本模块，另写渲染。
 //!
-//! # 事实与策略注入
-//!
-//! 「什么算可播」是内核的事实（`KNOWN_AUDIO_EXTS`），但本模块不依赖内核——
-//! 由产品经 [`FsBrowserConfig::audio_exts`] 传入扩展名清单（含 `.cue` 与否
-//! 由产品决定）。机制留通用、清单是参数。
+//! 不按扩展名限制可见条目；音频、视频音轨或其它文件能否使用由产品实际处理，
+//! 隐藏文件与 Windows 隐藏 / 系统目录仍按安全与可用性规则跳过。
 //!
 //! ## 目录条目排序规则
 //!
@@ -27,24 +24,9 @@ use std::path::{Path, PathBuf};
 /// 目录浏览的构造配置（事实注入，零内部依赖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsBrowserConfig {
-    /// 可播音频扩展名（小写、不含点）。来自内核 `KNOWN_AUDIO_EXTS`。
-    /// `.cue` 索引文件是通用音乐概念（非产品策略），本模块一律视为
-    /// 可进入条目（见 [`is_cue_file`]），无需在此清单中单独声明。
+    /// 产品的解码能力声明（小写、不含点），保留用于兼容构造接口。
+    /// 浏览器不再据此过滤文件；能否使用由实际解码或专用导入逻辑决定。
     pub audio_exts: &'static [&'static str],
-}
-
-/// 判断文件路径是否为受支持的音频文件（按扩展名，大小写不敏感）。
-///
-/// 判断依据仅看扩展名（不读文件头）：浏览器要在用户每次进入目录时
-/// 即时列出，读文件头会有可感延迟；真实格式由解码时再校验。
-fn is_supported(path: &Path, audio_exts: &[&str]) -> bool {
-    match path.extension() {
-        Some(ext) => {
-            let ext_lower = ext.to_string_lossy().to_lowercase();
-            audio_exts.contains(&ext_lower.as_str())
-        }
-        None => false,
-    }
 }
 
 /// 路径是否 `.cue` 分轨索引文件（大小写不敏感）。
@@ -54,7 +36,14 @@ pub fn is_cue_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
 }
 
-/// 一条目录条目（目录或音乐文件）。
+/// 路径是否 `.m3u` / `.m3u8` 播放列表（大小写不敏感）。
+pub fn is_m3u_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+}
+
+/// 一条目录条目（目录或普通文件）。
 ///
 /// 用枚举而非统一结构体（带 is_dir 标志），是因为目录和文件在
 /// UI 中的行为完全不同（目录可进入、文件可播放），枚举让这些
@@ -68,7 +57,7 @@ pub enum Entry {
         /// 完整路径。
         path: PathBuf,
     },
-    /// 音乐文件。同样保存显示名与完整路径。
+    /// 普通文件。同样保存显示名与完整路径。
     File {
         /// 显示名。
         name: String,
@@ -114,7 +103,7 @@ pub struct FsBrowser {
     /// 当前所在目录（current working directory）。
     cwd: PathBuf,
 
-    /// 当前目录下排序后的条目列表（已过滤隐藏文件和非音乐文件）。
+    /// 当前目录下排序后的条目列表（仅过滤隐藏 / 系统条目，不按扩展名过滤）。
     entries: Vec<Entry>,
 
     /// 选中条目的索引（0 起）。若 `entries` 为空，此值无意义但保持 0。
@@ -435,7 +424,7 @@ impl FsBrowser {
         }
     }
 
-    /// 收集指定目录（递归）下所有受支持的音频文件路径。
+    /// 收集指定目录（递归）下的全部普通文件路径。
     ///
     /// 用于"把整个目录加入播放列表"。带符号链接环防护。
     pub fn collect_music_recursive(dir: &Path, out: &mut Vec<PathBuf>, config: FsBrowserConfig) {
@@ -451,7 +440,7 @@ impl FsBrowser {
         dir: &Path,
         out: &mut Vec<PathBuf>,
         visited: &mut std::collections::HashSet<PathBuf>,
-        config: FsBrowserConfig,
+        _config: FsBrowserConfig,
     ) {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
@@ -481,9 +470,9 @@ impl FsBrowser {
                     Err(_) => continue,
                 };
                 if visited.insert(real.clone()) {
-                    Self::collect_inner(&path, out, visited, config);
+                    Self::collect_inner(&path, out, visited, _config);
                 }
-            } else if is_supported(&path, config.audio_exts) || is_cue_file(&path) {
+            } else {
                 out.push(path);
             }
         }
@@ -503,7 +492,7 @@ struct SearchProgress {
 /// 读取并过滤一个已规范化目录的条目：读目录、UTF-8/隐藏过滤、目录/文件分类、
 /// 排序（目录在前、文件在后）；Windows 盘符根额外列出其他盘符。
 /// 供同步导航（navigate_to）与后台异步载入共用。
-pub fn compute_entries(resolved: &Path, config: FsBrowserConfig) -> Result<Vec<Entry>, String> {
+pub fn compute_entries(resolved: &Path, _config: FsBrowserConfig) -> Result<Vec<Entry>, String> {
     let read = std::fs::read_dir(resolved)
         .map_err(|e| format!("无法读取目录“{}”：{e}", resolved.display()))?;
     let mut dirs = Vec::new();
@@ -527,7 +516,7 @@ pub fn compute_entries(resolved: &Path, config: FsBrowserConfig) -> Result<Vec<E
                 continue;
             }
             dirs.push(Entry::Dir { name, path });
-        } else if is_supported(&path, config.audio_exts) || is_cue_file(&path) {
+        } else {
             files.push(Entry::File { name, path });
         }
     }
@@ -590,7 +579,7 @@ fn filter_entries_by_name(entries: &[Entry], query: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// 递归收集 cwd 下所有目录与音乐文件（含子目录），用于浏览器搜索。
+/// 递归收集 cwd 下所有目录与普通文件（含子目录），用于浏览器搜索。
 ///
 /// 条目 name 使用**相对 cwd 的路径**（如 "专辑/01 - 稻香.mp3"）。
 /// 带符号链接环防护与条目数上限（超过上限截断，见私有常量
@@ -623,7 +612,7 @@ pub fn collect_recursive_entries(cwd: &Path, config: FsBrowserConfig) -> (Vec<En
     (dirs, progress.truncated)
 }
 
-/// 递归遍历目录树，收集目录与音乐文件（带符号链接环防护）。
+/// 递归遍历目录树，收集目录与普通文件（带符号链接环防护）。
 #[allow(clippy::too_many_arguments)]
 fn walk_recursive(
     base: &Path,
@@ -633,7 +622,7 @@ fn walk_recursive(
     visited: &mut std::collections::HashSet<PathBuf>,
     max_entries: usize,
     progress: &mut SearchProgress,
-    config: FsBrowserConfig,
+    _config: FsBrowserConfig,
 ) {
     if progress.truncated {
         return;
@@ -644,6 +633,11 @@ fn walk_recursive(
     };
     for entry in rd.flatten() {
         if progress.truncated {
+            return;
+        }
+        // 只有确实存在下一条待处理条目时才标记截断；恰好达到上限不算溢出。
+        if progress.count >= max_entries {
+            progress.truncated = true;
             return;
         }
         let path = entry.path();
@@ -674,6 +668,11 @@ fn walk_recursive(
                 Err(_) => continue,
             };
             if visited.insert(real) {
+                dirs.push(Entry::Dir {
+                    name: rel_name,
+                    path: path.clone(),
+                });
+                progress.count += 1;
                 walk_recursive(
                     base,
                     &path,
@@ -682,28 +681,15 @@ fn walk_recursive(
                     visited,
                     max_entries,
                     progress,
-                    config,
+                    _config,
                 );
-                dirs.push(Entry::Dir {
-                    name: rel_name,
-                    path,
-                });
-                progress.count += 1;
-                if progress.count >= max_entries {
-                    progress.truncated = true;
-                    return;
-                }
             }
-        } else if is_supported(&path, config.audio_exts) || is_cue_file(&path) {
+        } else {
             files.push(Entry::File {
                 name: rel_name,
                 path,
             });
             progress.count += 1;
-            if progress.count >= max_entries {
-                progress.truncated = true;
-                return;
-            }
         }
     }
 }
@@ -735,15 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn detects_supported_extensions() {
-        assert!(is_supported(Path::new("song.mp3"), cfg().audio_exts));
-        assert!(is_supported(Path::new("song.FLAC"), cfg().audio_exts));
-        assert!(is_supported(Path::new("track.m4a"), cfg().audio_exts));
-        assert!(!is_supported(Path::new("readme.txt"), cfg().audio_exts));
-        assert!(!is_supported(Path::new("noext"), cfg().audio_exts));
-        assert!(!is_supported(Path::new("cover.jpg"), cfg().audio_exts));
+    fn detects_playlist_extensions() {
         assert!(is_cue_file(Path::new("album.CUE")));
         assert!(!is_cue_file(Path::new("album.mp3")));
+        assert!(is_m3u_file(Path::new("list.m3u")));
+        assert!(is_m3u_file(Path::new("list.M3U8")));
+        assert!(!is_m3u_file(Path::new("song.mp3")));
     }
 
     #[test]
@@ -759,7 +742,10 @@ mod tests {
 
         let browser = FsBrowser::open(&tmp, cfg());
         let names: Vec<&str> = browser.entries().iter().map(|e| e.name()).collect();
-        assert_eq!(names, vec!["zAlbum", "aSong.mp3", "bsong.flac"]);
+        assert_eq!(
+            names,
+            vec!["zAlbum", "aSong.mp3", "bsong.flac", "readme.txt"]
+        );
         assert_eq!(browser.selected(), 0);
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -897,6 +883,37 @@ mod tests {
     }
 
     #[test]
+    fn walk_recursive_exact_limit_is_not_truncated() {
+        let tmp = std::env::temp_dir().join("tuneux_commonx_search_exact_limit_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        for i in 0..3 {
+            fs::File::create(tmp.join(format!("{i}.mp3"))).unwrap();
+        }
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(tmp.canonicalize().unwrap());
+        let mut progress = SearchProgress {
+            count: 0,
+            truncated: false,
+        };
+        walk_recursive(
+            &tmp,
+            &tmp,
+            &mut dirs,
+            &mut files,
+            &mut visited,
+            3,
+            &mut progress,
+            cfg(),
+        );
+        assert_eq!(files.len(), 3);
+        assert!(!progress.truncated, "恰好达到上限不得误报截断");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn ensure_visible_scrolls() {
         let tmp = std::env::temp_dir().join("tuneux_commonx_browser_scroll_test");
         let _ = fs::remove_dir_all(&tmp);
@@ -926,7 +943,7 @@ mod tests {
 
         let mut collected = Vec::new();
         FsBrowser::collect_music_recursive(&tmp, &mut collected, cfg());
-        assert_eq!(collected.len(), 3);
+        assert_eq!(collected.len(), 4);
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.0.0",
+  "description": "tuneux HarmonyOS entry module",
+  "main": "",
+  "author": "FreeYouth",
+  "license": "",
+  "dependencies": {}
+}

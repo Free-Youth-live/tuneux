@@ -32,7 +32,7 @@ tuneux · 第三方开源许可声明（THIRD-PARTY-LICENSES）
   crossbeam-channel 0.5.16  MIT OR Apache-2.0（Copyright (c) 2019 The Crossbeam Project Developers）
 
 插件
-  wasmi 2.0.0               MIT OR Apache-2.0（Robin Freyler）
+  wasmi 2.0.2               MIT OR Apache-2.0（Robin Freyler）
   ed25519-dalek 2.2.0       BSD-3-Clause（Copyright (c) 2017-2019 isis agora lovecruft）
 
 平台专属

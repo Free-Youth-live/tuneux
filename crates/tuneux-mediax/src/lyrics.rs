@@ -78,6 +78,12 @@ impl Lyrics {
         Some(Self::parse(&text))
     }
 
+    /// 按同一编码链读取歌词原文，供需要保留原始排版的调用方使用。
+    pub fn load_text_from_file(path: &Path) -> Option<String> {
+        let bytes = std::fs::read(path).ok()?;
+        Some(decode_bytes(&bytes))
+    }
+
     /// 从内嵌歌词文本解析（来自文件标签，如 ID3v2 USLT / Vorbis LYRICS）。
     ///
     /// 复用 [`Self::parse`] 的 LRC 解析。底层探测提取的 USLT/LYRICS 常见是
@@ -128,20 +134,24 @@ fn parse_offset(line: &str) -> Option<f64> {
 }
 
 /// 解析一行 LRC，返回该行的所有 (时间戳, 文本) 对。
+///
+/// 只消费**行首连续的**时间戳标签：`[00:01.00][00:05.00]文本`。
+/// 文本中间出现的方括号原样保留——此前扫描行内任意 `[...]` 会把
+/// `[00:01.00]Hello [world]` 的文本吞掉并遗留空文本、整行被丢弃
+/// 。
 fn parse_line(line: &str) -> Vec<(f64, String)> {
     let mut timestamps = Vec::new();
-    let mut rest = line;
-    // 逐个提取 [xxx] 标签，能解析成时间戳的收集起来
-    while let Some(start) = rest.find('[') {
-        let Some(rel_end) = rest[start + 1..].find(']') else {
+    let mut rest = line.trim_start();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
             break;
         };
-        let end = start + 1 + rel_end;
-        let tag = &rest[start + 1..end];
-        if let Some(ts) = parse_timestamp(tag) {
-            timestamps.push(ts);
-        }
-        rest = &rest[end + 1..];
+        let tag = &after_open[..close];
+        let Some(ts) = parse_timestamp(tag) else {
+            break;
+        };
+        timestamps.push(ts);
+        rest = &after_open[close + 1..];
     }
     let text = rest.trim().to_string();
     timestamps
@@ -350,5 +360,33 @@ mod tests {
                 let _ = Lyrics::from_embedded(&text);
             }
         }
+    }
+
+    /// 行内方括号不得吞掉歌词文本。
+    #[test]
+    fn mid_line_brackets_are_kept_as_text() {
+        let parsed = Lyrics::parse("[00:01.00]Hello [world]\n[00:02.00]副歌（[x2]）");
+        assert_eq!(parsed.lines.len(), 2, "两行都应保留");
+        assert_eq!(parsed.lines[0].text, "Hello [world]");
+        assert_eq!(parsed.lines[1].text, "副歌（[x2]）");
+    }
+
+    /// 行首多时间戳（副歌重复）仍拆成多行；非时间标签不作时间戳消费。
+    #[test]
+    fn leading_timestamps_only() {
+        let parsed = Lyrics::parse("[00:01.00][00:05.00]副歌");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].timestamp, 1.0);
+        assert_eq!(parsed.lines[1].timestamp, 5.0);
+        assert!(parsed.lines.iter().all(|l| l.text == "副歌"));
+        // 行首非时间标签（如 [ad-lib]）不产生歌词行。
+        assert!(Lyrics::parse("[ad-lib] 无时间戳").lines.is_empty());
+    }
+
+    /// 无时间戳文本（行内无行首标签）不产生歌词行；带标签但空文本被丢弃。
+    #[test]
+    fn plain_text_lines_are_skipped() {
+        assert!(Lyrics::parse("纯文本歌词\n第二行").lines.is_empty());
+        assert!(Lyrics::parse("[00:01.00]").lines.is_empty());
     }
 }

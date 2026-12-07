@@ -80,6 +80,12 @@ pub struct PlaylistState {
     pub items: Vec<PlaylistItem>,
     /// 旧版：随机开关（迁移入口，保存时清空）。
     pub shuffle: bool,
+    /// 整轨与 CUE 分轨书签；旧文件缺字段时为空，空集合不写入。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::bookmark::BookmarkList::is_empty"
+    )]
+    pub bookmarks: crate::bookmark::BookmarkList,
 }
 
 impl PlaylistState {
@@ -100,6 +106,13 @@ mod tests {
     /// 序列化往返：字段不丢失、不重命名（serde 契约冻结）。
     #[test]
     fn toml_roundtrip() {
+        let mut bookmarks = crate::bookmark::BookmarkList::default();
+        bookmarks.add(
+            std::path::Path::new("/music/a.flac"),
+            Some(60_000),
+            12.5,
+            "分轨",
+        );
         let state = PlaylistState {
             lists: vec![SavedList {
                 name: "默认".to_string(),
@@ -120,6 +133,7 @@ mod tests {
             current: None,
             items: Vec::new(),
             shuffle: false,
+            bookmarks,
         };
         let text = toml::to_string_pretty(&state).expect("序列化");
         let back: PlaylistState = toml::from_str(&text).expect("反序列化");
@@ -130,6 +144,8 @@ mod tests {
         assert_eq!(back.active, 0);
         assert!(back.positions.contains_key(&PathBuf::from("/music/a.flac")));
         assert!((back.replay_gain[&PathBuf::from("/music/a.flac")] + 6.2).abs() < 1e-9);
+        assert_eq!(back.bookmarks.items[0].position_secs, 12.5);
+        assert_eq!(back.bookmarks.items[0].cue_start_ms, Some(60_000));
     }
 
     /// 旧版单列表字段可独立加载（迁移入口：lists 为空 + items 有值）。

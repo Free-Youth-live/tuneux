@@ -313,11 +313,19 @@ fn album_total_duration(
 ) -> f64 {
     let mut total = 0.0;
     for &i in track_indices {
-        if let Some(item) = playlist.items().get(i) {
-            if let Some(md) = cache.get(&item.path) {
-                total += md.duration.unwrap_or(0.0);
-            }
-        }
+        let Some(item) = playlist.items().get(i) else {
+            continue;
+        };
+        let file_duration = cache.get(&item.path).and_then(|md| md.duration);
+        total += match &item.cue {
+            Some(cue) => match cue.end_ms {
+                Some(end) => end.saturating_sub(cue.start_ms) as f64 / 1000.0,
+                None => file_duration
+                    .map(|duration| (duration - cue.start_ms as f64 / 1000.0).max(0.0))
+                    .unwrap_or(0.0),
+            },
+            None => file_duration.unwrap_or(0.0),
+        };
     }
     total
 }
@@ -804,5 +812,48 @@ pub(super) fn draw_cover_browser(
             Style::default()
         };
         frame.render_widget(Paragraph::new(Span::styled(name, name_style)), name_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_duration_uses_cue_ranges_not_whole_file_per_track() {
+        let path = std::path::PathBuf::from("/music/album.flac");
+        let mut playlist = playlist::Playlist::new();
+        playlist.add(playlist::PlaylistItem {
+            path: path.clone(),
+            album: Some("Album".into()),
+            track_number: Some(1),
+            cue: Some(playlist::CueRef {
+                index: 1,
+                title: "One".into(),
+                performer: None,
+                start_ms: 0,
+                end_ms: Some(10_000),
+            }),
+        });
+        playlist.add(playlist::PlaylistItem {
+            path: path.clone(),
+            album: Some("Album".into()),
+            track_number: Some(2),
+            cue: Some(playlist::CueRef {
+                index: 2,
+                title: "Two".into(),
+                performer: None,
+                start_ms: 10_000,
+                end_ms: None,
+            }),
+        });
+        let cache = std::collections::HashMap::from([(
+            path,
+            metadata::TrackMetadata {
+                duration: Some(100.0),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(album_total_duration(&cache, &playlist, &[0, 1]), 100.0);
     }
 }

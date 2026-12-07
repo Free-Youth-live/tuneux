@@ -114,6 +114,14 @@ if ! ( cd "$BUILD" && "$SRC/configure" \
   tail -30 "$OUT/configure.log"
   exit 1
 fi
+# zig 的 Linux 目标能找到 sysctl 符号，却没有 sys/sysctl.h；CPU 数量会
+# 继续走 sysconf，关闭这个未被平台使用的误检测，官方源码保持不改动。
+case " $FFMPEG_CROSS_OPTS " in
+  *" --target-os=linux "*)
+    sed -i.bak 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' "$BUILD/config.h"
+    rm -f "$BUILD/config.h.bak"
+    ;;
+esac
 tail -3 "$OUT/configure.log"
 echo "· make -j$JOBS"
 # 成功时保持静默（FFmpeg 构建输出上万行，会淹没 CI 日志）；失败时留末 40 行。
@@ -147,7 +155,7 @@ cp "$SRC/COPYING.LGPLv2.1" "$DIST/licenses/"
 # —— 第 5 步：产物自检（许可纯度 + 禁项扫描） ——
 FF_BIN="$DIST/bin/ffmpeg"
 [ -f "$FF_BIN" ] || FF_BIN="$DIST/bin/ffmpeg.exe"
-# ffprobe 同口径回退：Windows（msys2/mingw64）腿产出为 .exe，下方哈希登记
+# ffprobe 同口径回退：Windows（MSYS2）腿产出为 .exe，下方哈希登记
 # 若硬编码无后缀路径会取不到文件，在 set -e 下中断整个构建。
 FFPROBE_BIN="$DIST/bin/ffprobe"
 [ -f "$FFPROBE_BIN" ] || FFPROBE_BIN="$DIST/bin/ffprobe.exe"

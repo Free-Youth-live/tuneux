@@ -29,3 +29,10 @@ docs/
 
 # macOS 目录元数据（发布前物理清除；防误入库）
 .DS_Store
+
+# —— 鸿蒙构建与本机依赖（原生静态库由 build-native.sh 重建）——
+/platform/harmony/entry/build/
+/platform/harmony/entry/src/main/cpp/libs/
+/platform/harmony/oh_modules/
+/platform/harmony/node_modules/
+*.hap

@@ -76,8 +76,10 @@ fn replay_current(
             _ => {}
         }
     }
-    if let (Some(db), Some(path)) = (stale_gain, current_path) {
-        replay_gain_insert_lru(replay_gain_cache, replay_gain_order, path.to_path_buf(), db);
+    if !matches!(decision, tuneux_mediax::PlaybackDecision::PlayRange { .. }) {
+        if let (Some(db), Some(path)) = (stale_gain, current_path) {
+            replay_gain_insert_lru(replay_gain_cache, replay_gain_order, path.to_path_buf(), db);
+        }
     }
 }
 
@@ -153,13 +155,8 @@ impl App {
         // 记住切换前的路径：同一整轨文件的 CUE 分轨切换走文件内 Seek（不重开）。
         let prev_path = self.current_path.clone();
         let same_file = prev_path.as_ref() == Some(&path);
-        let prev_cover = same_file
-            .then(|| {
-                self.current_metadata
-                    .as_ref()
-                    .and_then(|md| md.cover.clone())
-            })
-            .flatten();
+        let prev_cover =
+            tuneux_mediax::metadata::preserved_cover(same_file, self.current_metadata.as_ref());
         self.current_metadata = Some(self.get_or_extract_metadata(&path));
         // CUE 分轨：标题/表演者优先取 .cue 内的曲目信息——与列表口径一致，
         // 状态栏与系统媒体面板显示分轨名而非整轨专辑名。
@@ -228,24 +225,24 @@ impl App {
                     None => engine.send(audio::AudioCmd::Play(path.clone())),
                 }
             }
-            // ReplayGain：查缓存应用整曲增益（dB → 线性；首次播放无缓存 = 1.0）。
-            // 所有切曲路径统一应用（含 CUE），避免沿用上一曲的残留增益。
-            let rg_gain = self
-                .replay_gain_cache
-                .get(&path)
-                .copied()
-                .map(|db| 10f64.powf(db / 20.0) as f32)
-                .unwrap_or(1.0);
+            // ReplayGain：普通文件复用缓存；CUE 分轨不读写整轨缓存，
+            // 防止分轨之间或分轨与整轨之间错误套用增益。
+            let rg_gain = tuneux_mediax::replay_gain_for_item(
+                &self.replay_gain_cache,
+                &path,
+                cue_override.is_some(),
+            );
             engine.set_replay_gain(rg_gain);
             // Gapless：预载下一曲（顺序播放预测；shuffle/单曲循环返回 None 不预载；
             // CUE 分轨按区间预载——同文件相邻分轨无缝衔接）。
             let next = self.playlist.peek_next_item(config.repeat);
             engine.send(audio::AudioCmd::PreloadNext(next.map(preload_target_of)));
         }
-        // 旧曲滞留的测量增益归档（下次播放旧曲时直接复用，免重测）；
-        // 经 cache_replay_gain 走 LRU 上限。
-        if let (Some(db), Some(old)) = (stale_gain, prev_path) {
-            self.cache_replay_gain(old, db);
+        // 普通旧曲归档测量结果；CUE 分轨不写入整轨缓存。
+        if !old_is_cue {
+            if let (Some(db), Some(old)) = (stale_gain, prev_path) {
+                self.cache_replay_gain(old, db);
+            }
         }
     }
 
@@ -301,14 +298,13 @@ impl App {
                 self.playlist.expand_album(&album);
             }
         }
-        // ReplayGain：无缝切到新曲，应用新曲增益（避免沿用上一曲残留增益）。
+        // 无缝切换同样遵守分轨缓存边界：CUE 不套用同文件其它分轨的测量值。
         if let Some(path) = &self.current_path {
-            let rg_gain = self
-                .replay_gain_cache
-                .get(path)
-                .copied()
-                .map(|db| 10f64.powf(db / 20.0) as f32)
-                .unwrap_or(1.0);
+            let rg_gain = tuneux_mediax::replay_gain_for_item(
+                &self.replay_gain_cache,
+                path,
+                self.current_item_is_cue(),
+            );
             if let Some(engine) = &self.engine {
                 engine.set_replay_gain(rg_gain);
             }
@@ -393,17 +389,18 @@ impl App {
                         }
                         // 单曲循环无"下一曲"：显式取消残留预载。
                         engine.send(audio::AudioCmd::PreloadNext(None));
-                        // 同曲重复应用同一增益（幂等），切曲路径统一。
-                        let rg_gain = self
-                            .replay_gain_cache
-                            .get(&path)
-                            .copied()
-                            .map(|db| 10f64.powf(db / 20.0) as f32)
-                            .unwrap_or(1.0);
+                        // 普通曲目循环复用缓存；分轨不沿用整轨或其它分轨的测量值。
+                        let rg_gain = tuneux_mediax::replay_gain_for_item(
+                            &self.replay_gain_cache,
+                            &path,
+                            self.current_item_is_cue(),
+                        );
                         engine.set_replay_gain(rg_gain);
                     }
-                    if let Some(db) = stale_gain {
-                        self.cache_replay_gain(path, db);
+                    if cue.is_none() {
+                        if let Some(db) = stale_gain {
+                            self.cache_replay_gain(path, db);
+                        }
                     }
                 }
             }
@@ -475,7 +472,8 @@ impl App {
             // 末尾态双判据：进度判定（有时长曲目）∪ 引擎末尾标志——
             // 无时长曲目（Opus 后端 duration=0；FFmpeg 探测失败亦无时长）
             // 进度判定永假，EOF 后靠标志重播，而非无效 Resume（只解暂停、不出声）。
-            let at_end = engine.at_eof() || (end_secs > 0.0 && engine.position() >= end_secs - 0.1);
+            let at_end =
+                engine.at_eof() || (end_secs > start && engine.position() >= end_secs - 0.1);
             let decision = tuneux_mediax::toggle_decision(is_playing, at_end, cue.as_ref());
             match decision {
                 tuneux_mediax::PlaybackDecision::Pause => {

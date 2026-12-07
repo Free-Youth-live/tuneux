@@ -115,7 +115,7 @@ impl HostState {
                 .table_elements(MAX_TABLE_ELEMENTS)
                 // 内存 / 表**个数**上限 = 1：wasmi 的 memory_size / table_elements
                 // 是**逐件**上限（wasmi_core limiter 文档："applied to each linear
-                // memory individually"），不限个数时会被多实例放大——wasmi 2.0.0
+                // memory individually"），不限个数时会被多实例放大——wasmi 2.0.2
                 // 的 DEFAULT_MEMORY_LIMIT / DEFAULT_TABLE_LIMIT 均为 10 000
                 //（wasmi/src/limiter.rs），即 `(memory 4) × 10 000` 可把 4 页
                 // 配额放大到 4 万页（≈2.5 GiB），表元素同理。
@@ -495,15 +495,23 @@ impl LoadedPlugin {
         // 先绑定槽位再执行 init：init 期间的宿主函数调用据此校验，
         // 插件只能写自己分配的槽（防跨槽覆盖）。
         self.store.data_mut().assigned_slot = Some(slot);
-        let func = self
-            .instance
-            .get_typed_func::<(i32,), i32>(&self.store, "init")
-            .map_err(|e| HostError::Export(e.to_string()))?;
-        self.store
-            .set_fuel(self.fuel_per_call)
-            .map_err(|e| HostError::Trap(e.to_string()))?;
-        func.call(&mut self.store, (slot as i32,))
-            .map_err(|e| HostError::Trap(e.to_string()))
+        let result = (|| {
+            let func = self
+                .instance
+                .get_typed_func::<(i32,), i32>(&self.store, "init")
+                .map_err(|e| HostError::Export(e.to_string()))?;
+            self.store
+                .set_fuel(self.fuel_per_call)
+                .map_err(|e| HostError::Trap(e.to_string()))?;
+            func.call(&mut self.store, (slot as i32,))
+                .map_err(|e| HostError::Trap(e.to_string()))
+        })();
+        if result.is_err() {
+            // 导出缺失、燃料设置或执行失败都不是一次成功的初始化；回滚后才可重试。
+            self.initialized = false;
+            self.store.data_mut().assigned_slot = None;
+        }
+        result
     }
 
     /// 只读访问宿主状态（均衡器槽位 / 日志）。
@@ -658,6 +666,34 @@ mod tests {
             vec!["eq loaded".to_string()],
             "log 应追加到宿主日志"
         );
+    }
+
+    #[test]
+    fn failed_init_rolls_back_state_and_allows_retry() {
+        let wasm = wat::parse_str("(module)").expect("WAT 应编译");
+        let host = WasmHost::new(
+            100_000,
+            4,
+            std::array::from_fn(|_| Arc::new(EqParams::new())),
+            std::array::from_fn(|_| Arc::new(CompressorParams::new())),
+        );
+        let mut plugin = host
+            .load(
+                &wasm,
+                "missing-init",
+                b"",
+                None,
+                &TrustList::default(),
+                &[],
+                &[],
+            )
+            .expect("无 init 的插件应能完成装载");
+        for _ in 0..2 {
+            let error = plugin.call_init(2).expect_err("缺少 init 必须失败");
+            assert!(matches!(error, HostError::Export(_)));
+            assert!(!plugin.initialized);
+            assert_eq!(plugin.store.data().assigned_slot, None);
+        }
     }
 
     #[test]

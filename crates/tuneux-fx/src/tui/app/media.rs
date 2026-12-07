@@ -9,22 +9,30 @@ use tuneux_mediax::metadata;
 use super::App;
 
 impl App {
-    /// 扫描池结果合入播放列表时回填元数据缓存。
-    ///
-    /// 扫描工人只把专辑/曲序留进条目，标题/歌手被丢弃——这里对缓存
-    /// 缺失的非 CUE 条目补一次提取，使「按曲名/歌手搜索」对刚加入的
-    /// 未播曲目也能命中。提取在 UI 线程做，但每个条目只发生一次，且
-    /// 受主循环排空上限（每帧 64 条）自然分批；封面字节照热路径口径剥离。
+    /// 扫描结果合入时把缺失路径交给后台元数据池，不在 UI 线程读盘。
     pub(crate) fn fill_scan_metadata_cache(&mut self, items: &[tuneux_mediax::PlaylistItem]) {
         for item in items {
-            // CUE 分轨的标题/表演者存在 cue 引用里，搜索已直接匹配；
-            // 同路径多分轨共用整轨元数据，不必逐轨重复提取。
-            if item.cue.is_some() || self.metadata_cache.contains_key(&item.path) {
+            // CUE 标题/表演者已在分轨引用中；同路径分轨共用一次整轨读取。
+            if item.cue.is_some()
+                || self.metadata_cache.contains_key(&item.path)
+                || !self.metadata_pending.insert(item.path.clone())
+            {
                 continue;
             }
-            let mut md = metadata::TrackMetadata::from_file(&item.path);
-            md.cover = None;
-            self.metadata_cache.insert(item.path.clone(), md);
+            self.metadata_pool.submit(item.path.clone());
+        }
+    }
+
+    /// 有界合入后台标签结果；热路径已提取的缓存不被旧结果覆盖。
+    pub(crate) fn drain_metadata_backfill(&mut self, limit: usize) {
+        let mut drained = 0;
+        while drained < limit {
+            let Some((path, metadata)) = self.metadata_pool.try_recv() else {
+                break;
+            };
+            self.metadata_pending.remove(&path);
+            self.metadata_cache.entry(path).or_insert(metadata);
+            drained += 1;
         }
     }
 
@@ -240,7 +248,7 @@ mod tests {
         let wav = write_minimal_wav(&dir, "tuneux_fx_scan_fill.wav");
         let cue_path = std::path::PathBuf::from("/nonexistent/cue.flac");
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         let batch = [
             tuneux_mediax::PlaylistItem {
                 path: wav.clone(),
@@ -262,7 +270,15 @@ mod tests {
             },
         ];
         app.fill_scan_metadata_cache(&batch);
-        let md = app.metadata_cache.get(&wav).expect("普通条目应回填缓存");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.metadata_cache.contains_key(&wav) && std::time::Instant::now() < deadline {
+            app.drain_metadata_backfill(64);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let md = app
+            .metadata_cache
+            .get(&wav)
+            .expect("普通条目应后台回填缓存");
         assert_eq!(
             md.title.as_deref(),
             Some("tuneux_fx_scan_fill"),
@@ -282,7 +298,7 @@ mod tests {
         let dir = std::env::temp_dir().join("tuneux_fx_scan_fill_keep");
         let wav = write_minimal_wav(&dir, "tuneux_fx_scan_fill_keep.wav");
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         let existing = metadata::TrackMetadata {
             title: Some("已有标题".into()),
             ..Default::default()

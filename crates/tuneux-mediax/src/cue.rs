@@ -414,7 +414,17 @@ fn read_cue_sheet(cue_path: &Path) -> Option<CueSheet> {
 fn resolve_audio_path(cue_path: &Path, sheet: &CueSheet) -> Option<PathBuf> {
     let name = sheet.audio_file.as_deref()?;
     let dir = cue_path.parent().unwrap_or_else(|| Path::new("."));
-    let p = dir.join(name);
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Windows 风格分隔符的 FILE 名在非 Windows 平台（如 Android）按字面拼接
+    // 会找不到音频；归一化后再试一次。
+    let normalized = name.replace('\\', "/");
+    if normalized == name {
+        return None;
+    }
+    let p = dir.join(normalized);
     p.is_file().then_some(p)
 }
 
@@ -458,7 +468,7 @@ pub fn cue_items_from_cue_file(cue_path: &Path) -> Option<(Vec<PlaylistItem>, us
 /// 把一批已收集的音乐文件路径构建为播放列表条目：整轨 + 同名 `.cue`
 /// 展开为分轨，其余按普通条目；元数据**缓存优先**（未命中才探测文件）。
 /// 纯函数（只读磁盘、无 App 状态），可在后台线程运行。
-/// 第三元返回值 = 本批跳过的数据轨总数（供 UI 一次性提示）。
+/// 第三元返回值 = 本次展开跳过的数据轨总数（供 UI 一次性提示）。
 #[allow(clippy::type_complexity)]
 pub fn build_items_for_paths(
     paths: &[PathBuf],
@@ -558,6 +568,24 @@ FILE "album.flac" WAVE
     fn multi_file_rejected() {
         let cue = "FILE \"a.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\nFILE \"b.flac\" WAVE\n  TRACK 02 AUDIO\n    INDEX 01 01:00:00\n";
         assert!(parse_cue(cue).is_err());
+    }
+
+    /// FILE 名带 Windows 反斜杠：非 Windows 平台归一化后仍能找到音频
+    /// 。
+    #[test]
+    fn resolve_audio_path_normalizes_windows_separators() {
+        let dir = std::env::temp_dir().join(format!("tuneux_cue_bs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let audio = dir.join("sub").join("track.flac");
+        std::fs::write(&audio, b"x").unwrap();
+        let cue_path = dir.join("album.cue");
+        let content = "FILE \"sub\\\\track.flac\" WAVE\nTRACK 01 AUDIO\n  INDEX 01 00:00:00\n";
+        std::fs::write(&cue_path, content.as_bytes()).unwrap();
+        let sheet = parse_cue_sheet(content).expect("应能解析");
+        let resolved = resolve_audio_path(&cue_path, &sheet).expect("反斜杠名应能归一化找到音频");
+        assert_eq!(resolved, audio);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

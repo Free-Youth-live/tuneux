@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn filter_playlist_matches_cached_title_and_artist() {
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         let path = PathBuf::from("/music/01.flac");
         app.playlist.add(playlist::PlaylistItem {
             path: path.clone(),
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn filter_playlist_falls_back_to_path_match() {
         let config = crate::config::Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         let path = PathBuf::from("/music/月半小夜曲.flac");
         app.playlist.add(playlist::PlaylistItem {
             path: path.clone(),

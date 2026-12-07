@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::playlist::PlaylistItem;
 
-use tuneux_commonx::{sanitize_f32, sanitize_f64, validate_keymap};
+use tuneux_commonx::{atomic_write, sanitize_f32, sanitize_f64, validate_keymap};
 
 /// 配置操作结果别名。
 ///
@@ -261,6 +261,7 @@ msg.cue_fail = \"cue 解析失败或 FILE 引用的音频文件不存在\"\n\
 msg.empty = \"（未播放）\"\n\
 msg.scan_dir = \"正在扫描目录\"\n\
 msg.added = \"已加入 {} 首\"\n\
+msg.not_audio = \"非音频文件，未加入播放列表\"\n\
 msg.skipped_data = \"已跳过 {} 条数据轨（不可播放）\"\n\
 msg.thread_fail = \"线程启动失败\"\n\
 search.esc_exit = \"Esc 退出\"\n\
@@ -275,6 +276,7 @@ msg.lyrics_offset = \"歌词偏移\"\n\
 msg.rg_state = \"ReplayGain\"\n\
 msg.save_fail = \"保存失败\"\n\
 msg.saved_m3u = \"已保存 {} 首到 {}\"\n\
+msg.m3u_skipped = \"已跳过 {} 个非 UTF-8 路径\"\n\
 msg.unknown_cmd = \"未知命令：{}（输入 help）\"\n\
 msg.usage_bm_del = \"用法：bookmark-del <索引>\"\n\
 msg.usage_repeat = \"用法：repeat <off|list|single>\"\n\
@@ -466,8 +468,8 @@ pub struct Config {
     #[serde(default = "default_playback_medium")]
     pub playback_medium: String,
 
-    /// 文件浏览器占终端宽度的比例（0.1 ~ 0.9）。
-    /// 例如 0.4 表示左侧浏览器占 40%，右侧元数据/播放列表占 60%。
+    /// 浏览器比例系数（0.1 ~ 0.9）。实际布局中浏览器占该系数的 70%，
+    /// 例如 0.4 对应约 28%；封面模式则按该系数的 100% 计算。
     /// 用 f32 比例而非固定字符数，以自适应不同终端宽度。
     #[serde(default = "default_browser_ratio")]
     pub browser_ratio: f32,
@@ -499,8 +501,8 @@ pub struct Config {
     /// 默认空 map：全部沿用内置默认键（空格/n/p/+/-），旧配置无需迁移。
     /// 未知动作名或无法解析的键描述会被忽略并回退默认键，绝不 panic。
     ///
-    /// 已接入按键处理（优先于内置默认键）；合法动作名见 KEYMAP_ACTIONS
-    ///（toggle_play / next / prev / volume_up / volume_down）。
+    /// 已接入按键处理（优先于内置默认键）；合法动作名以 `KEYMAP_ACTIONS`
+    /// 的完整清单为准，不再只列播放与音量相关的五个动作。
     #[serde(default)]
     pub keymap: HashMap<String, String>,
     /// 系统媒体键开关（默认开启）。
@@ -528,7 +530,7 @@ fn default_playback_medium() -> String {
     "none".to_string()
 }
 
-/// 默认浏览器比例：0.4（左 40%）。
+/// 默认浏览器比例系数：0.4（实际浏览器约占左 28%）。
 fn default_browser_ratio() -> f32 {
     0.4
 }
@@ -871,13 +873,10 @@ pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
     (PlaylistState::default(), LoadStatus::Missing)
 }
 
-/// 保存播放状态到独立文件 `tuneux-fx-playlist.toml`。
-///
-/// 保存失败静默吞掉、不阻塞退出（理由同 [`save`]：运行期打印会弄脏屏幕）。
-/// 损坏停写锁置位时整体跳过，见 [`load_playlist_state_with_status`]。
-pub fn save_playlist_state(state: &PlaylistState) {
-    let _ =
-        save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED);
+/// 保存播放状态到独立文件 `tuneux-fx-playlist.toml`，返回因非 UTF-8 路径跳过的条数。
+/// 单个无法文本化的路径不再导致整份列表、断点、书签与响度记录全部保存失败。
+pub fn save_playlist_state(state: &PlaylistState) -> ConfigResult<usize> {
+    save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED)
 }
 
 /// 带停写锁检查的播放状态保存（锁与路径均可注入，便于单元测试）。
@@ -885,37 +884,34 @@ fn save_playlist_state_to_if_unlocked(
     path: &Path,
     state: &PlaylistState,
     locked: &AtomicBool,
-) -> ConfigResult<()> {
+) -> ConfigResult<usize> {
     if locked.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(0);
     }
     save_playlist_state_to(path, state)
 }
 
 /// 保存播放状态到指定路径（内部接口，便于单元测试）。
-fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<()> {
+fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<usize> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(state)?;
-    atomic_write(path, &text)?;
-    Ok(())
+    let mut clean = state.clone();
+    let skipped = tuneux_mediax::retain_utf8_playlist_paths(
+        &mut clean.items,
+        &mut clean.current,
+        &mut clean.current_cue,
+        &mut clean.positions,
+        &mut clean.replay_gain,
+        Some(&mut clean.bookmarks),
+    );
+    atomic_write(path, &toml::to_string_pretty(&clean)?)?;
+    Ok(skipped)
 }
 
 // =============================================================================
 // 单元测试
 // =============================================================================
-/// 原子写文件：先写同目录临时文件再 rename 替换。
-///
-/// 直接 `fs::write` 是「原地截断再写」，写入过程中断电/强杀会产生半截文件，
-/// 下次启动解析失败 → 回退默认值 → 播放列表/断点/键位静默丢失。
-/// rename(2) 在同一文件系统上是原子操作，要么旧文件完整、要么新文件完整。
-fn atomic_write(path: &Path, content: &str) -> ConfigResult<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {

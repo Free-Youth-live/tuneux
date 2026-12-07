@@ -69,6 +69,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
+use super::source::MediaSource;
 
 /// 需要 FFmpeg 才能解码的文件扩展名集合（大小写不敏感）。
 ///
@@ -123,10 +124,10 @@ fn sane_channels(ch: u16) -> bool {
     (1..=MAX_SANE_CHANNELS).contains(&ch)
 }
 
-/// 判断路径是否应交给 FFmpeg 后端处理（按扩展名，大小写不敏感）。
-pub(crate) fn is_ffmpeg_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
+/// 判断源是否应交给 FFmpeg 后端处理（按扩展名，大小写不敏感）。
+pub(crate) fn is_ffmpeg_source(source: &MediaSource) -> bool {
+    source
+        .extension()
         .map(|ext| {
             let lower = ext.to_ascii_lowercase();
             FFMPEG_EXTENSIONS.contains(&lower.as_str())
@@ -319,7 +320,11 @@ fn probe_media(ffprobe: &Path, path: &Path) -> Option<ProbeInfo> {
 ///
 /// ffprobe 缺席 / 失败返回 None，引擎按既有口径回退
 /// （`open` 侧同步回退 48k 出口，行为同改造前）。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
+/// 子进程工具需要真实文件路径：仅路径态源可探测，Fd/Memory 态返回 None。
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
+    let MediaSource::Path(path) = source else {
+        return None;
+    };
     let ffprobe = ffprobe_bin()?;
     // 探测出口与 open_impl 同口径过合理性钳制：恶意容器声明的荒谬采样率
     // 不得原样流出到直通/重建路径。
@@ -466,12 +471,21 @@ pub(crate) struct FfmpegBackend {
 }
 
 impl FfmpegBackend {
-    /// 打开文件并启动 ffmpeg 子进程。
+    /// 打开媒体源并启动 ffmpeg 子进程。
     ///
     /// 先解析 ffmpeg 二进制（查找链 + 许可闸门，结果缓存）；不可用
     /// 返回 `Unsupported`（优雅降级）。ffprobe 探测失败仅回退 48k 出口，
     /// 不阻断打开。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
+    ///
+    /// 能力边界：子进程经命令行 `-i <路径>` 消费音源，需要真实文件
+    /// 系统路径——仅路径态源支持；Fd/Memory 态返回 `Unsupported`
+    ///（桌面长尾链路恒为路径态，行为零变化；移动端长尾另案）。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let MediaSource::Path(path) = source else {
+            return Err(DecodeError::Unsupported(
+                "FFmpeg 后端仅支持路径态音源（子进程需要真实文件路径）".to_string(),
+            ));
+        };
         let ffmpeg = ffmpeg_bin().ok_or_else(|| {
             DecodeError::Unsupported(
                 "ffmpeg 未找到，或二进制为不合规构建（含 --enable-gpl / --enable-nonfree）"
@@ -1103,21 +1117,30 @@ mod tests {
         ] {
             let name = format!("a.{ext}");
             assert!(
-                is_ffmpeg_path(Path::new(&name)),
+                is_ffmpeg_source(&MediaSource::from_path(&name)),
                 "视频容器 {ext} 应在清单内"
             );
         }
-        assert!(!is_ffmpeg_path(Path::new("a.ofr")), "ofr 应已删除");
-        assert!(is_ffmpeg_path(Path::new("A.MKV")), "大小写不敏感");
+        assert!(
+            !is_ffmpeg_source(&MediaSource::from_path("a.ofr")),
+            "ofr 应已删除"
+        );
+        assert!(
+            is_ffmpeg_source(&MediaSource::from_path("A.MKV")),
+            "大小写不敏感"
+        );
         for ext in [
             "ape", "wma", "tak", "mpc", "shn", "ac3", "dts", "tta", "dsf", "dff", "flv",
         ] {
             let name = format!("a.{ext}");
-            assert!(is_ffmpeg_path(Path::new(&name)), "音频长尾 {ext} 应保留");
+            assert!(
+                is_ffmpeg_source(&MediaSource::from_path(&name)),
+                "音频长尾 {ext} 应保留"
+            );
         }
         // symphonia 格式不在清单（进程内后端优先）
-        assert!(!is_ffmpeg_path(Path::new("a.mp3")));
-        assert!(!is_ffmpeg_path(Path::new("a.flac")));
+        assert!(!is_ffmpeg_source(&MediaSource::from_path("a.mp3")));
+        assert!(!is_ffmpeg_source(&MediaSource::from_path("a.flac")));
     }
 
     // ---------------- 真实二进制冒烟（ignored） ----------------

@@ -11,11 +11,10 @@
 //! 参考：RFC 3533（Ogg 封装）、RFC 7845 §4（Opus 的 Ogg 映射）。
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use super::decoder::DecodeError;
+use super::source::{MediaSource, ReadSeek};
 
 /// Ogg 捕获模式（页头固定魔数）。
 const CAPTURE_PATTERN: &[u8; 4] = b"OggS";
@@ -28,10 +27,11 @@ const PAGE_HEADER_LEN: usize = 27;
 /// 下一段仍属于同一个逻辑包。
 const LACING_CONTINUE: u8 = 255;
 
-/// 跨页重组包的字节上限：合法 Opus 包不超过 1275 字节（RFC 6716 上限）。
-/// Ogg 通用层按最严的合法上限设防——全 255 续段表的畸形流会把整文件
-/// 累积进内存，超限视为畸形流报解码错误。
-const MAX_REASSEMBLED_PACKET_LEN: usize = 1275;
+/// 跨页重组包的字节上限：Ogg 组装层只防「全 255 续段表的畸形流把整文件
+/// 累积进内存」，取宽松边界；**1275 字节是 Opus 音频包的协议上限，不适用于
+/// 头包**（OpusTags 可含封面、任意长），故不在组装层套用（
+/// 此前两处混用导致大标签 .opus 整文件打不开）。音频包上限在 Opus 协议层校验。
+const MAX_REASSEMBLED_PACKET_LEN: usize = 8 * 1024 * 1024;
 
 /// Ogg 页头类型 bit0：续页标记——该页以"前一页未完包"的续段开头。
 /// 续页不能作为 seek 起点（直接落到它会把未完包解成被截断的首包）。
@@ -84,8 +84,8 @@ pub(crate) struct OggSeekPoint {
 /// 的页——这覆盖 opusenc / ffmpeg 等标准编码器产出的 `.opus`（Opus 流即
 /// 首流）；含 Skeleton 前缀的罕见容器暂不支持（会报"非 OpusHead 头包"）。
 pub(crate) struct OggOpusReader {
-    /// 底层文件缓冲读取器（BufReader 提升小步读性能；实现 Seek 供重扫）。
-    reader: BufReader<File>,
+    /// 底层流缓冲读取器（BufReader 提升小步读性能；实现 Seek 供重扫）。
+    reader: BufReader<Box<dyn ReadSeek>>,
     /// 已锁定的目标流序列号；None 表示尚未读到任何页。
     serial: Option<u32>,
     /// 跨页未完包：遇到 255 续段时暂存，待 <255 的段收尾后成包。
@@ -98,9 +98,9 @@ pub(crate) struct OggOpusReader {
 }
 
 impl OggOpusReader {
-    /// 打开文件并构造 Ogg 读取器（不读取任何数据）。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        let file = File::open(path)?;
+    /// 打开媒体源并构造 Ogg 读取器（不读取任何数据）。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let file = source.open()?;
         Ok(Self {
             reader: BufReader::new(file),
             serial: None,
@@ -274,10 +274,10 @@ impl OggOpusReader {
                     return Err(DecodeError::Decode("Ogg 段表长度越界".to_string()));
                 }
                 self.pending.extend_from_slice(&page.payload[offset..end]);
-                // 防畸形流无界累积：跨页包超过合法 Opus 包上限即报错。
+                // 防畸形流无界累积：跨页包超过宽松上限即报错（头包允许大）。
                 if self.pending.len() > MAX_REASSEMBLED_PACKET_LEN {
                     return Err(DecodeError::Decode(
-                        "Ogg 跨页包超过 Opus 包上限（1275 字节）".to_string(),
+                        "Ogg 跨页包超过组装上限（8 MiB）".to_string(),
                     ));
                 }
                 offset = end;
@@ -295,12 +295,12 @@ impl OggOpusReader {
     }
 }
 
-/// 轻量探测：文件是否"看起来像" Ogg Opus（不建立解码器、零副作用）。
+/// 轻量探测：源是否"看起来像" Ogg Opus（不建立解码器、零副作用）。
 ///
 /// 只读首个 Ogg 页的页头 + 段表 + 首段前 8 字节，比对 OpusHead 魔数；
 /// 任何读取失败都视为"不是"（由调用方回退 symphonia 探测）。
-pub(crate) fn looks_like_ogg_opus(path: &Path) -> bool {
-    let Ok(mut file) = File::open(path) else {
+pub(crate) fn looks_like_ogg_opus(source: &MediaSource) -> bool {
+    let Ok(mut file) = source.open() else {
         return false;
     };
 
@@ -450,7 +450,8 @@ mod tests {
         );
         let path = write_temp_ogg("bos_header", &bytes);
 
-        let mut reader = OggOpusReader::open(&path).expect("应能打开合法 Ogg 文件");
+        let mut reader =
+            OggOpusReader::open(&MediaSource::from_path(&path)).expect("应能打开合法 Ogg 文件");
         let pkt = reader
             .next_packet()
             .expect("应能读出一个完整包")
@@ -466,7 +467,7 @@ mod tests {
     fn parse_eos_page_header_type_does_not_leak() {
         let bytes = page(0x04, 999, 0xAABB_CCDD, 7, &[1], &[0xFF]);
         let path = write_temp_ogg("eos_header", &bytes);
-        let mut reader = OggOpusReader::open(&path).expect("应能打开");
+        let mut reader = OggOpusReader::open(&MediaSource::from_path(&path)).expect("应能打开");
         let pkt = reader.next_packet().expect("应能读出").expect("应非空");
         assert_eq!(pkt, vec![0xFF]);
         assert!(reader.next_packet().expect("EOF").is_none());
@@ -482,7 +483,7 @@ mod tests {
         let payload: Vec<u8> = (0..10).collect();
         let bytes = page(0x00, 0, 0x0000_0001, 0, &[10], &payload);
         let path = write_temp_ogg("single_seg", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let pkt = r.next_packet().expect("packet ok").expect("some");
         assert_eq!(pkt.len(), 10);
         assert_eq!(pkt, payload, "单段负载应原样返回");
@@ -497,7 +498,7 @@ mod tests {
         let payload: Vec<u8> = (0..12).collect();
         let bytes = page(0x00, 0, 0x0000_0002, 0, &[3, 4, 5], &payload);
         let path = write_temp_ogg("multi_seg", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
 
         let p1 = r.next_packet().expect("p1 ok").expect("p1 some");
         let p2 = r.next_packet().expect("p2 ok").expect("p2 some");
@@ -517,7 +518,7 @@ mod tests {
         let payload: Vec<u8> = (0..n).map(|i| (i & 0xFF) as u8).collect();
         let bytes = page(0x00, 0, 0x0000_0003, 0, &[255, 255, 3], &payload);
         let path = write_temp_ogg("continued_one_page", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
 
         let pkt = r.next_packet().expect("packet ok").expect("some");
         assert_eq!(pkt.len(), 513, "续段应拼成 513 字节单一包");
@@ -545,7 +546,7 @@ mod tests {
         stream.extend_from_slice(&p2);
 
         let path = write_temp_ogg("cross_page", &stream);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
 
         let pkt = r.next_packet().expect("packet ok").expect("some");
         assert_eq!(pkt.len(), 300, "跨页包应拼成 300 字节");
@@ -567,7 +568,7 @@ mod tests {
         stream.extend_from_slice(&p2);
         stream.extend_from_slice(&p3);
         let path = write_temp_ogg("cross_three_pages", &stream);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
 
         let pkt = r.next_packet().expect("ok").expect("some");
         assert_eq!(pkt.len(), 700, "三页跨页包应拼成 700 字节");
@@ -584,7 +585,7 @@ mod tests {
     fn reject_non_ogg_magic_returns_decode_error() {
         let bytes = build_page(b"XXXX", 0, 0, 0, 0x1234_5678, 0, 0, &[0], &[]);
         let path = write_temp_ogg("bad_magic", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let err = r.next_packet().expect_err("魔数错应报解码错误");
         let msg = format!("{err}");
         assert!(
@@ -599,7 +600,7 @@ mod tests {
     fn reject_unsupported_ogg_version_returns_unsupported_error() {
         let bytes = build_page(b"OggS", 1, 0, 0, 0x1234_5678, 0, 0, &[0], &[]);
         let path = write_temp_ogg("bad_version", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let err = r.next_packet().expect_err("版本错应报不支持");
         let msg = format!("{err}");
         assert!(
@@ -616,7 +617,7 @@ mod tests {
         let payload = [0xAA, 0xBB, 0xCC];
         let bytes = page(0x00, 0, 0xCAFE_BABE, 42, &[5, 5], &payload);
         let path = write_temp_ogg("bad_lacing", &bytes);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let err = r.next_packet().expect_err("段表越界应报错");
         // 生产代码以底层 IO 错误（failed to fill whole buffer）上报越界——
         // 属合法错误路径；断言错误非空即可，不绑定具体文案。
@@ -644,7 +645,7 @@ mod tests {
         stream.extend_from_slice(&audio2);
         let path = write_temp_ogg("seek_index", &stream);
 
-        let mut reader = OggOpusReader::open(&path).expect("open ok");
+        let mut reader = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let idx = reader.scan_seek_index().expect("索引扫描应成功");
         assert_eq!(idx.len(), 3, "续页不应进入索引");
         assert_eq!(idx[0].granule_position, 0);
@@ -681,31 +682,43 @@ mod tests {
         let mut stream = p1;
         stream.extend_from_slice(&p2);
         let path = write_temp_ogg("cap_ok", &stream);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
         let pkt = r.next_packet().expect("packet ok").expect("some");
         assert_eq!(pkt.len(), 1275, "恰在上限的包应正常重组");
         assert!(r.next_packet().expect("eof").is_none());
         let _ = fs::remove_file(&path);
     }
 
-    /// 超过上限（1276 字节：5×255 + 1）的跨页包应报 DecodeError::Decode。
+    /// 头包可超过 1275 字节（OpusTags 含封面等大标签）：组装层不得套用
+    /// 音频包的协议上限（此前两处混用，大标签 .opus 打不开）。
     #[test]
-    fn reassembly_rejects_packet_over_size_limit() {
-        let payload: Vec<u8> = (0..1276).map(|i| (i & 0xFF) as u8).collect();
-        let p1 = page(
-            0x00,
-            0,
-            0x0000_DEF1,
-            0,
-            &[255, 255, 255, 255, 255],
-            &payload[..1275],
-        );
-        let p2 = page(0x01, u64::MAX, 0x0000_DEF1, 1, &[1], &payload[1275..]);
-        let mut stream = p1;
-        stream.extend_from_slice(&p2);
-        let path = write_temp_ogg("cap_over", &stream);
-        let mut r = OggOpusReader::open(&path).expect("open ok");
-        let err = r.next_packet().expect_err("超限跨页包应报错");
+    fn reassembly_accepts_oversized_header_packet() {
+        // 4096 字节：16×255 续段 + 16 字节收尾，单页完成。
+        let payload: Vec<u8> = (0..4096).map(|i| (i & 0xFF) as u8).collect();
+        let mut lacing = vec![255u8; 16];
+        lacing.push(16);
+        let p = page(0x00, 0, 0x0000_DEF2, 0, &lacing, &payload);
+        let path = write_temp_ogg("cap_header", &p);
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
+        let pkt = r.next_packet().expect("packet ok").expect("some");
+        assert_eq!(pkt.len(), 4096, "头包不受 1275 音频包上限约束");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 无界累积防线：永不收尾的续段流超过 8 MiB 组装上限应报 DecodeError。
+    #[test]
+    fn reassembly_rejects_unbounded_accumulation() {
+        // 每页 255 段 ×255 字节 = 65025 字节；135 页 ≈ 8.56 MiB > 8 MiB。
+        let seg: Vec<u8> = vec![0u8; 65025];
+        let lacing = vec![255u8; 255];
+        let mut stream = Vec::new();
+        for seq in 0..135u32 {
+            let header_type = if seq == 0 { 0x00 } else { 0x01 };
+            stream.extend_from_slice(&page(header_type, 0, 0x0000_DEF3, seq, &lacing, &seg));
+        }
+        let path = write_temp_ogg("cap_unbounded", &stream);
+        let mut r = OggOpusReader::open(&MediaSource::from_path(&path)).expect("open ok");
+        let err = r.next_packet().expect_err("无界累积应报错");
         assert!(
             matches!(err, DecodeError::Decode(_)),
             "应为 DecodeError::Decode，实际：{err}"

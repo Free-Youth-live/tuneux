@@ -38,6 +38,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 测试
         run: cargo test --workspace
+      - name: 发布包校验器正反例
+        run: python3 tools/test-assert-release-package.py
       - name: 依赖核查（advisories / bans / licenses / sources）
         run: |
           cargo install cargo-deny --locked --version 0.20.2
@@ -54,6 +56,30 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
       - name: 编译检查（全目标全特性）
-        run: cargo check --workspace --all-targets --all-features
+        run: |
+          New-Item -ItemType File -Force windows-ci.log | Out-Null
+          cargo check --workspace --all-targets --all-features 2>&1 | Tee-Object -FilePath windows-ci.log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 测试（fx 插件验签守卫）
-        run: cargo test -p tuneux-fx
+        run: |
+          cargo test -p tuneux-fx -- --test-threads=1 --nocapture 2>&1 | Tee-Object -FilePath windows-ci.log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 发布包校验器正反例（Windows）
+        run: |
+          python tools/test-assert-release-package.py 2>&1 | Tee-Object -FilePath windows-ci.log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 输出 Windows 失败摘要
+        if: failure()
+        run: |
+          if (Test-Path windows-ci.log) {
+            $log = Get-Content -Tail 50 windows-ci.log | Out-String
+            $log = $log.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Host "::error::$log"
+          }
+      - name: 上传 Windows 检查日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ci-logs
+          path: windows-ci.log
+          if-no-files-found: ignore

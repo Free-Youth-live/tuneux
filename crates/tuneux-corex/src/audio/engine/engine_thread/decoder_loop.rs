@@ -57,6 +57,18 @@ fn current_channels(state: &SharedState, fallback: usize) -> usize {
     }
 }
 
+/// 无缝切换时仍留在环中的旧曲帧数：尝试推入量须先扣除放弃样本，
+/// 再减去回调已消费量；任一步都饱和，异常计数不得下溢。
+fn tail_frames_after_drops(
+    pushed: u64,
+    dropped_samples: usize,
+    channels: usize,
+    played: u64,
+) -> u64 {
+    let dropped_frames = (dropped_samples / channels.max(1)) as u64;
+    pushed.saturating_sub(dropped_frames).saturating_sub(played)
+}
+
 pub(super) fn try_load(
     path: &std::path::Path,
     current: &mut Option<Box<dyn DecoderBackend>>,
@@ -66,7 +78,29 @@ pub(super) fn try_load(
     device_sample_rate: u32,
     device_channels: usize,
 ) -> bool {
-    match open_backend(path) {
+    try_load_source(
+        &crate::audio::MediaSource::from_path(path),
+        current,
+        resampler,
+        state,
+        failed_tx,
+        device_sample_rate,
+        device_channels,
+    )
+}
+
+/// 媒体源版装载（SAF 描述符 / 内存流等）：与 Path 版共用同一条
+/// 解码/重采样/状态同步链路，仅打开方式改为 MediaSource 工厂。
+pub(super) fn try_load_source(
+    source: &crate::audio::MediaSource,
+    current: &mut Option<Box<dyn DecoderBackend>>,
+    resampler: &mut Option<Resample>,
+    state: &Arc<SharedState>,
+    failed_tx: &Sender<()>,
+    device_sample_rate: u32,
+    device_channels: usize,
+) -> bool {
+    match crate::audio::open_backend_source(source) {
         Ok(dec) => {
             // 取当前流的实际采样率（SharedState.stream_sample_rate）。
             // 此值由音频线程在流初始化/重建时写入——解码线程不能用
@@ -138,10 +172,8 @@ pub(super) fn try_load(
             state.set_src_params(None); // 同上：源参数快照一并清空
                                         // 把错误暴露给 UI：让用户知道"刚才那首被跳过了"，
                                         // 而不是默默下一首。path 用 file_name() 截短避免整路径刷屏。
-            let fname = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+                                        // 源名截短避免整路径刷屏（Path 取文件名，Fd/Memory 取 hint）。
+            let fname = source.hint().to_string();
             state.set_last_error(format!("打开失败 [{fname}]：{e}"));
             state.signal_playback_finished(); // 通知音频线程暂停
             let _ = failed_tx.send(()); // 通知主线程（无法播放）
@@ -194,6 +226,13 @@ pub(super) fn decoder_loop(
     // 已推入 ringbuf 的设备帧数（重采样后）：finished 路径的 flush 尾巴
     // 按区间设备帧长截断，防 position 越过区间终点。
     let mut range_pushed_frames: u64 = 0;
+    // push_all 因重试超限放弃的样本数（排空判定据此扣减有效推入帧）。
+    let mut dropped_total: usize = 0;
+    // Load/Seek 后、首次推入前须等回调完成 flush 清环（bounded ~1s）。
+    // cpal 回调启动有延迟（本机实测 >50ms，audio_loop 侧等待会超时放行），
+    // 不等则解码线程抢跑推入的新曲数据会被首回调 clear 吞掉（约 0.6~2 秒；
+    // 2026-11-24 真机重播 2.823s / 桌面首播 ~3.1s 提前 TrackFinished 根因）。
+    let mut need_clear_wait: bool = false;
 
     while !close.load(Ordering::Relaxed) {
         // —— 1. 处理命令（非阻塞）——
@@ -204,15 +243,17 @@ pub(super) fn decoder_loop(
                 preloaded = match target {
                     // 预载失败静默：真正切到该曲时 try_load 会走"无法播放"通道报错。
                     Some(t) => {
-                        // WavPack 后端「打开即整段解码」——在解码线程上同步 open
-                        // 会占住本线程数秒，抽干 ringbuf（约 2 秒）导致当前曲目
-                        // 断音。跳过预载；真正切曲时当前曲已停，同步 open 无害。
-                        let is_wv = t
+                        // WavPack 与 DSD 后端都会在打开时整段读入并建立解码状态；
+                        // 在解码线程同步 open 会抽干当前曲的环形缓冲。它们不预载，
+                        // 等当前曲结束后再走正常加载与错误提示路径。
+                        let whole_file_on_open = t
                             .path
                             .extension()
                             .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("wv"));
-                        if is_wv {
+                            .is_some_and(|e| {
+                                matches!(e.to_ascii_lowercase().as_str(), "wv" | "dsf" | "dff")
+                            });
+                        if whole_file_on_open {
                             None
                         } else {
                             let range = t.start_secs.map(|s| (s, t.end_secs));
@@ -257,6 +298,11 @@ pub(super) fn decoder_loop(
                 draining = false;
                 preloaded = None;
                 range_end = None;
+                // 本曲推入帧计数清零：排空判定按「消费帧 ≥ 本曲推入帧」对比
+                //（见 draining 分支），累计值会让下一曲永远判不成立。
+                range_decoded_frames = 0;
+                range_pushed_frames = 0;
+                dropped_total = 0;
                 // 解码恢复：清除末尾态（加载失败路径已在 try_load 内置位）。
                 if decoding {
                     state.clear_at_eof();
@@ -265,9 +311,54 @@ pub(super) fn decoder_loop(
                     // 本条覆盖此前残留的无缝切换通知。
                     let _ = cur_track_tx.send(Some((path, None)));
                 }
+                need_clear_wait = decoding;
                 current_rate = current.as_ref().and_then(|b| b.params().sample_rate);
                 // ReplayGain：新曲目重置流式分析器（按流采样率分析重采样后样本）。
                 // 开关关闭时不建分析器，省去每样本累计开销。
+                analyzer = if state.replay_gain_enabled() {
+                    Some(super::super::rg::LoudnessAnalyzer::new(
+                        analyzer_rate(&state, device_sample_rate),
+                        current_channels(&state, device_channels),
+                    ))
+                } else {
+                    None
+                };
+            }
+            Ok(DecoderCmd::LoadSource(source)) => {
+                // 媒体源装载（SAF 描述符 / 内存流）：与 Load 同流程，仅打开
+                // 方式不同。cur_track 仅 Path 态可同步——Fd/Memory 态的设备
+                // 热切换 reload 需要源级恢复能力（后续批次），先清空避免
+                // 误用上一曲路径重载。
+                decoding = try_load_source(
+                    &source,
+                    &mut current,
+                    &mut resampler,
+                    &state,
+                    &failed_tx,
+                    device_sample_rate,
+                    device_channels,
+                );
+                draining = false;
+                preloaded = None;
+                range_end = None;
+                // Fd/Memory 与 Path 共用同一排空计数生命周期；旧曲累计值
+                // 会让本曲消费帧永远追不上推入帧，EOF 后无法发送 finished。
+                range_decoded_frames = 0;
+                range_pushed_frames = 0;
+                dropped_total = 0;
+                if decoding {
+                    state.clear_at_eof();
+                    match &source {
+                        crate::audio::MediaSource::Path(p) => {
+                            let _ = cur_track_tx.send(Some((p.clone(), None)));
+                        }
+                        _ => {
+                            let _ = cur_track_tx.send(None);
+                        }
+                    }
+                }
+                need_clear_wait = decoding;
+                current_rate = current.as_ref().and_then(|b| b.params().sample_rate);
                 analyzer = if state.replay_gain_enabled() {
                     Some(super::super::rg::LoudnessAnalyzer::new(
                         analyzer_rate(&state, device_sample_rate),
@@ -292,6 +383,10 @@ pub(super) fn decoder_loop(
                     draining = false;
                     preloaded = None;
                     range_end = None;
+                    range_decoded_frames = 0;
+                    range_pushed_frames = 0;
+                    dropped_total = 0;
+                    need_clear_wait = true;
                     state.clear_at_eof();
                     // 当前曲目同步（整文件）。
                     let _ = cur_track_tx.send(Some((path, None)));
@@ -312,6 +407,135 @@ pub(super) fn decoder_loop(
                             Err(e) => {
                                 state.reset_position(0.0);
                                 state.set_last_error(format!("断点定位失败，改从头播放：{e}"));
+                            }
+                        }
+                    }
+                } else {
+                    decoding = false;
+                    draining = false;
+                }
+            }
+            Ok(DecoderCmd::LoadSourceAndSeek { source, secs }) => {
+                // 媒体源断点续播：与 LoadAndSeek 同流程，仅打开方式不同。
+                if try_load_source(
+                    &source,
+                    &mut current,
+                    &mut resampler,
+                    &state,
+                    &failed_tx,
+                    device_sample_rate,
+                    device_channels,
+                ) {
+                    decoding = true;
+                    draining = false;
+                    preloaded = None;
+                    range_end = None;
+                    range_decoded_frames = 0;
+                    range_pushed_frames = 0;
+                    dropped_total = 0;
+                    need_clear_wait = true;
+                    state.clear_at_eof();
+                    match &source {
+                        crate::audio::MediaSource::Path(p) => {
+                            let _ = cur_track_tx.send(Some((p.clone(), None)));
+                        }
+                        _ => {
+                            let _ = cur_track_tx.send(None);
+                        }
+                    }
+                    current_rate = current.as_ref().and_then(|b| b.params().sample_rate);
+                    analyzer = if state.replay_gain_enabled() {
+                        Some(super::super::rg::LoudnessAnalyzer::new(
+                            analyzer_rate(&state, device_sample_rate),
+                            current_channels(&state, device_channels),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(dec) = current.as_mut() {
+                        match dec.seek(secs) {
+                            Ok(actual) => state.reset_position(actual),
+                            Err(e) => {
+                                state.reset_position(0.0);
+                                state.set_last_error(format!("断点定位失败，改从头播放：{e}"));
+                            }
+                        }
+                    }
+                } else {
+                    decoding = false;
+                    draining = false;
+                }
+            }
+            Ok(DecoderCmd::LoadSourceRange {
+                source,
+                start_secs,
+                end_secs,
+            }) => {
+                // 媒体源区间播放（CUE 分轨）：与 LoadRange 同流程，仅打开方式不同。
+                if try_load_source(
+                    &source,
+                    &mut current,
+                    &mut resampler,
+                    &state,
+                    &failed_tx,
+                    device_sample_rate,
+                    device_channels,
+                ) {
+                    decoding = true;
+                    draining = false;
+                    preloaded = None;
+                    current_rate = current.as_ref().and_then(|b| b.params().sample_rate);
+                    analyzer = if state.replay_gain_enabled() {
+                        Some(super::super::rg::LoudnessAnalyzer::new(
+                            analyzer_rate(&state, device_sample_rate),
+                            current_channels(&state, device_channels),
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut actual_start = start_secs;
+                    let seek_ok = current
+                        .as_mut()
+                        .is_some_and(|dec| match dec.seek(start_secs) {
+                            Ok(actual) => {
+                                actual_start = actual;
+                                true
+                            }
+                            Err(_) => false,
+                        });
+                    if !seek_ok {
+                        state.set_last_error(format!(
+                            "无法定位区间起点 {start_secs:.1}s：{}",
+                            source.hint()
+                        ));
+                        state.signal_playback_finished();
+                        let _ = failed_tx.send(());
+                        decoding = false;
+                        draining = false;
+                        range_end = None;
+                    } else {
+                        state.clear_at_eof();
+                        range_base = actual_start;
+                        state.reset_position(actual_start);
+                        range_decoded_frames = 0;
+                        range_pushed_frames = 0;
+                        dropped_total = 0;
+                        need_clear_wait = true;
+                        range_end = end_secs;
+                        let file_dur = current.as_ref().and_then(|b| b.params().duration);
+                        let len = match (end_secs, file_dur) {
+                            (Some(e), _) => (e - start_secs).max(0.0),
+                            (None, Some(d)) => (d - start_secs).max(0.0),
+                            (None, None) => 0.0,
+                        };
+                        state.set_duration(len);
+                        match &source {
+                            crate::audio::MediaSource::Path(p) => {
+                                let _ = cur_track_tx
+                                    .send(Some((p.clone(), Some((actual_start, end_secs)))));
+                            }
+                            _ => {
+                                let _ = cur_track_tx.send(None);
                             }
                         }
                     }
@@ -378,6 +602,8 @@ pub(super) fn decoder_loop(
                         state.reset_position(actual_start);
                         range_decoded_frames = 0;
                         range_pushed_frames = 0;
+                        dropped_total = 0;
+                        need_clear_wait = true;
                         range_end = end_secs;
                         let file_dur = current.as_ref().and_then(|b| b.params().duration);
                         let len = match (end_secs, file_dur) {
@@ -409,6 +635,7 @@ pub(super) fn decoder_loop(
                             }
                             state.reset_position(actual);
                             state.bump_flush();
+                            need_clear_wait = true;
                             // seek 后重建流式响度分析器：置 None 会让本曲剩余部分
                             // 不参与测量、曲终不写 measured_gain_db，App 会把上一曲
                             // 的陈旧增益错配给本曲（下次播放增益错配）。
@@ -422,9 +649,14 @@ pub(super) fn decoder_loop(
                             };
                             if range_end.is_some() {
                                 range_base = actual;
-                                range_decoded_frames = 0;
-                                range_pushed_frames = 0;
                             }
+                            // reset_position 已清零消费帧，推入/丢弃计数也必须
+                            // 同步清零；普通整曲 Seek 与区间 Seek 都适用。
+                            range_decoded_frames = 0;
+                            range_pushed_frames = 0;
+                            dropped_total = 0;
+                            // 定位后的下一曲由产品按当前列表重新指定，旧预载不得再切换。
+                            preloaded = None;
                             decoding = true;
                             draining = false;
                             state.clear_at_eof();
@@ -439,6 +671,7 @@ pub(super) fn decoder_loop(
                 decoding = false;
                 draining = false;
                 current = None;
+                preloaded = None;
                 range_end = None;
                 // 旧缓冲由回调侧 flush 处理
                 // 当前曲目同步清除：停止后无「在播曲目」，
@@ -472,8 +705,19 @@ pub(super) fn decoder_loop(
         // 长暂停还会一路丢到 EOF 误触发切歌）。挂起解码线程，只处理命令，
         // Resume 后从原位置继续，零丢失。
         if decoding && state.is_playing() {
+            // 首推前等回调清环确认（bounded ~1s）；回调未启动则超时放行，
+            // 走既有 push_all 重试上限兜底，不新增死锁风险。
+            if need_clear_wait {
+                for _ in 0..500 {
+                    if state.flush_acked() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                need_clear_wait = false;
+            }
             if let Some(dec) = current.as_mut() {
-                // 本批使用的流通道数（热切换后随 SharedState 动态变化）
+                // 当前流通道数（热切换后随 SharedState 动态变化）
                 let cur_ch = current_channels(&state, device_channels);
                 // 先取一批并做 PlayRange 终点截断（终点在重采样前、按文件
                 // 采样率累计）；截后为空或文件 EOF 都汇入 hit_end 统一处理。
@@ -520,7 +764,7 @@ pub(super) fn decoder_loop(
                         };
                         range_pushed_frames += (final_samples.len() / cur_ch.max(1)) as u64;
                         // 推入 ringbuf（满了阻塞等待）
-                        push_all(&mut producer, &final_samples, cur_ch);
+                        dropped_total += push_all(&mut producer, &final_samples, cur_ch);
                         // ReplayGain：喂入流式分析器（重采样后的设备率样本）
                         if let Some(a) = analyzer.as_mut() {
                             a.feed(&final_samples);
@@ -556,26 +800,30 @@ pub(super) fn decoder_loop(
                             == current_rate
                         && preloaded.as_ref().and_then(|(_, b, _)| b.params().channels)
                             == current.as_ref().and_then(|c| c.params().channels);
-                    if let Some(rs) = resampler.as_mut() {
-                        // flush 失败：20-30ms 尾部静默丢失，不打断结束流程。
-                        // （运行期 eprintln 会弄脏 raw-mode 屏幕，故静默。）
-                        if let Ok(mut tail) = rs.flush() {
-                            // PlayRange finished（非无缝切换）：尾巴按区间设备帧长
-                            // 截断，防 position 越过区间终点（gapless 场景尾巴
-                            // 交给切换吃掉，不截）。
-                            if let (Some(end), false) = (range_end, can_switch) {
-                                let rate = analyzer_rate(&state, device_sample_rate).max(1);
-                                let range_frames =
-                                    ((end - range_base).max(0.0) * f64::from(rate)) as u64;
-                                let remaining = range_frames.saturating_sub(range_pushed_frames);
-                                let keep = remaining as usize * cur_ch;
-                                if tail.len() > keep {
-                                    tail.truncate(keep);
+                    // 无缝切换时保留重采样器的输入余量与滤波器历史，让下一曲
+                    // 直接延续同一输出流；flush 后的状态不能再用于下一曲。
+                    // 只有不再无缝切换时才抽出滤波器尾巴并进入排空。
+                    if !can_switch {
+                        if let Some(rs) = resampler.as_mut() {
+                            // flush 失败：尾部静默丢失，不打断结束流程。
+                            // （运行期 eprintln 会弄脏 raw-mode 屏幕，故静默。）
+                            if let Ok(mut tail) = rs.flush() {
+                                // PlayRange 的尾巴按区间设备帧长截断，防止进度越过终点。
+                                if let Some(end) = range_end {
+                                    let rate = analyzer_rate(&state, device_sample_rate).max(1);
+                                    let range_frames =
+                                        ((end - range_base).max(0.0) * f64::from(rate)) as u64;
+                                    let remaining =
+                                        range_frames.saturating_sub(range_pushed_frames);
+                                    let keep = remaining as usize * cur_ch;
+                                    if tail.len() > keep {
+                                        tail.truncate(keep);
+                                    }
                                 }
-                            }
-                            if !tail.is_empty() {
-                                range_pushed_frames += (tail.len() / cur_ch.max(1)) as u64;
-                                push_all(&mut producer, &tail, cur_ch);
+                                if !tail.is_empty() {
+                                    range_pushed_frames += (tail.len() / cur_ch.max(1)) as u64;
+                                    dropped_total += push_all(&mut producer, &tail, cur_ch);
+                                }
                             }
                         }
                     }
@@ -621,18 +869,35 @@ pub(super) fn decoder_loop(
                             } else {
                                 None
                             };
-                            // 区间状态续接：新区间的起点 / 终点 / 计数清零。
+                            // 区间状态续接：新区间的起点 / 终点；整曲与区间都重置计数。
                             match next_range {
                                 Some((start, end)) => {
                                     range_base = start;
                                     range_end = end;
-                                    range_decoded_frames = 0;
-                                    range_pushed_frames = 0;
                                 }
                                 None => {
                                     range_end = None;
                                 }
                             }
+                            // 旧曲尾巴仍在环中且先于新曲数据被消费：把尾巴帧
+                            // 计入推入基线——否则 frames_played 混入尾巴帧，排空判定
+                            // 「消费 ≥ 推入」提前约一个尾巴时长成立，gapless 链上
+                            // 每曲结尾被吞。
+                            // 真实尾巴 = 旧曲「有效入环 − 已消费」帧数。
+                            // range_pushed_frames 在 push_all 前累加，必须扣除 dropped_total；
+                            // 否则流重建窗口放弃过的样本会被误算成仍在环中，最终无法排空。
+                            // 不能取 occupied_len：0.5.2 缓存包装的生产侧读数高估
+                            // 在环量（实测多计 ~0.24s），会把基线抬过头、排空判定
+                            // 永不成立（2026-11-28 回归测试实测）。
+                            let tail_frames = tail_frames_after_drops(
+                                range_pushed_frames,
+                                dropped_total,
+                                cur_ch,
+                                state.frames_played(),
+                            );
+                            range_decoded_frames = 0;
+                            range_pushed_frames = tail_frames;
+                            dropped_total = 0;
                             // 同采样率同声道：resampler 配置不变，可直接复用；
                             // 重置解码状态继续推数据。
                             decoding = true;
@@ -642,7 +907,6 @@ pub(super) fn decoder_loop(
                             // 实现真正无缝（重采样器滤波尾巴已在上方 flush 推入）。
                             // 进度基准设为负的尾巴时长——旧曲尾巴播完前
                             // position ≤ 0（UI 侧钳制显示为 0），播完后新曲从 0 起。
-                            let tail_frames = producer.occupied_len() / cur_ch.max(1);
                             // 尾巴样本按流的真实采样率换算：原生直通会重建流、改变采样率，
                             // 不能用 spawn 捕获的 device_sample_rate，否则时长会偏约 8%。
                             let tail_secs = tail_frames as f64
@@ -676,7 +940,15 @@ pub(super) fn decoder_loop(
             // 在 >0，finished 不会触发——这是设计行为：用户暂停时保留尾巴、
             // 不自动切歌；Resume 后尾巴播完仍会正常上报结束。用户也可用
             // Next（Play→Load）/ Seek / Stop 任一退出排空态。
-            if producer.occupied_len() == 0 {
+            // 结束判定不信任 ringbuf 的 occupied_len：0.5.2 缓存包装实测
+            // 会把「还剩约 2 秒数据」误报为 0（真机重播 2.823s、桌面首播
+            // ~3.1s 提前 TrackFinished，2026-11-24 实测定位）。改按「消费帧数
+            // ≥ 有效推入帧数」判定——两者同为设备率帧、同源精确。
+            let cur_ch = current_channels(&state, device_channels);
+            let effective_pushed =
+                range_pushed_frames.saturating_sub((dropped_total / cur_ch.max(1)) as u64);
+            let frames_played = state.frames_played();
+            if frames_played >= effective_pushed {
                 draining = false;
                 state.signal_playback_finished(); // 通知音频线程暂停
                 let _ = finished_tx.send(());
@@ -729,12 +1001,11 @@ mod tests {
         Idle,
     }
 
-    /// decoder_loop 状态机的纯函数对照（测试模块私有）。
+    /// 解码门控与 EOF 后排空的简化模型（测试模块私有）。
     ///
-    /// 字段含义严格对齐生产代码 `decoder_loop` 中的同名变量：
     /// - `decoding`：是否应继续解码当前文件
     /// - `draining`：是否处于 EOF 后排空等待
-    /// - `occupied`：ringbuf 已占用样本数（draining 完成条件）
+    /// - `occupied`：本模型的占位样本数，不等同生产的 frames_played 排空判据
     /// - `decoded_calls`：累计"调过 decode_next"的次数（验证 is_playing 门控）
     /// - `signal_finished_calls`：累计 signal_playback_finished 调用次数
     struct DecoderSim {
@@ -756,14 +1027,14 @@ mod tests {
             }
         }
 
-        /// 单 tick 判定：严格对照 decoder_loop 的规则。
+        /// 单 tick 判定：验证解码门控与排空状态转移，不复刻生产的帧计数实现。
         ///
-        /// 对照规则（与 `decoder_loop` 同步）：
         /// 1. `if decoding && state.is_playing()` → 调 decode_next：
         ///    - Ok(Some(s))：累加 occupied（生产代码会 adapt/resample/push）
         ///    - Ok(None)：decoding=false, draining=true（不立即上报）
         ///    - Err：decoding=false, draining=false, signal_playback_finished
-        /// 2. `else if draining` → occupied==0 时上报结束并退出 draining
+        /// 2. `else if draining` → 本模型 occupied==0 时上报结束；生产使用
+        ///    frames_played >= effective_pushed，由真实环形缓冲回归测试覆盖
         /// 3. else → Idle（生产代码 sleep；测试不 sleep）
         ///
         /// 注：本对照**不**真调 push_all / flush，只关注状态转移。
@@ -1061,10 +1332,22 @@ mod range_tests {
     /// 返回（全部消费到的样本, 是否发生无缝切换, 结束时的 duration,
     /// 末尾态, 解码线程推送的全部「当前曲目」通知）。
     fn drive(cmds: Vec<DecoderCmd>) -> (Vec<f32>, bool, f64, bool, Vec<Option<CurrentTrack>>) {
+        drive_with(cmds, 1 << 20, false)
+    }
+
+    /// 参数化驱动：环容量 + 实时速率消费开关。
+    /// realtime=true 时按 44.1kHz 立体声真实速率（2ms 步进 + 小数余量）消费，
+    /// 模拟音频回调——解码线程全速推数据时旧曲尾巴会滞留在环里，
+    /// 用于复现生产尺寸环下的 gapless 吞尾。
+    fn drive_with(
+        cmds: Vec<DecoderCmd>,
+        ring_capacity: usize,
+        realtime: bool,
+    ) -> (Vec<f32>, bool, f64, bool, Vec<Option<CurrentTrack>>) {
         let state = Arc::new(SharedState::default());
         state.set_playing(true);
         let state_in = state.clone();
-        let (prod, mut cons) = HeapRb::<f32>::new(1 << 20).split();
+        let (prod, mut cons) = HeapRb::<f32>::new(ring_capacity).split();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (fin_tx, fin_rx) = crossbeam_channel::unbounded();
         let (fail_tx, _fail_rx) = crossbeam_channel::unbounded::<()>();
@@ -1082,10 +1365,36 @@ mod range_tests {
         }
         let mut out = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut budget_carry = 0f64;
+        let mut frame_carry = 0usize;
         loop {
-            while let Some(s) = cons.try_pop() {
-                out.push(s);
+            // 实时模式：每 2ms 步进预算 = 44100×2 样本/秒 的对应量，
+            // 小数部分跨步进累积；非实时模式一次清空。
+            let budget = if realtime {
+                budget_carry += 44100.0 * 2.0 * 0.002;
+                let n = budget_carry.floor() as usize;
+                budget_carry -= budget_carry.floor();
+                n
+            } else {
+                usize::MAX
+            };
+            let mut popped = 0usize;
+            while popped < budget {
+                match cons.try_pop() {
+                    Some(s) => {
+                        out.push(s);
+                        popped += 1;
+                    }
+                    None => break,
+                }
             }
+            // 与真实回调同口径：按消费样本累加已播放帧数（排空判定依赖）。
+            // 跨 tick 结转单样本：奇数样本数时 /2 截断会每 tick 丢半帧，
+            // 累积缺口让「消费 ≥ 推入」永不成立（测试助手缺陷，真实回调
+            // 恒为帧对齐块，无此问题）。
+            let frames_this_tick = (popped + frame_carry) / 2;
+            frame_carry = (popped + frame_carry) % 2;
+            state.add_frames(frames_this_tick as u64);
             if fin_rx.try_recv().is_ok() {
                 break;
             }
@@ -1170,6 +1479,46 @@ mod range_tests {
             "第二段终点帧错位"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// gapless 吞尾回归：生产尺寸环（192000 样本
+    /// ≈ 2 秒）+ 实时速率消费——切换时旧曲尾巴滞留在环里。修复前
+    /// frames_played 混入尾巴帧，排空判定提前成立、新曲结尾被吞（输出
+    /// 缺一个尾巴时长）；修复后尾巴帧计入推入基线，两段必须恰为 2 秒整。
+    #[test]
+    fn play_range_gapless_realtime_tail() {
+        let path = make_ramp_wav(132300); // 3 秒
+        let (out, switched, _, _, _) = drive_with(
+            vec![
+                DecoderCmd::LoadRange {
+                    path: path.clone(),
+                    start_secs: 1.0,
+                    end_secs: Some(2.0),
+                },
+                DecoderCmd::Preload(Some(PreloadTarget::range(path.clone(), 2.0, Some(3.0)))),
+            ],
+            192000, // 生产尺寸：RING_CAPACITY
+            true,   // 实时速率消费，尾巴保持在环里
+        );
+        assert!(switched, "相邻区间应发生无缝切换");
+        assert_eq!(out.len(), 176400, "两段区间合计应恰为 2 秒（结尾不得被吞）");
+        assert_eq!(out[0], frame_value(44100), "第一段起点帧错位");
+        assert_eq!(
+            out[out.len() - 2],
+            frame_value(88200 + 44100 - 1),
+            "第二段终点帧错位（吞尾证据）"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 丢弃样本不得计入无缝切换尾巴：旧公式会多算 2,000 帧，
+    /// 使最终排空条件延迟甚至永不成立；异常计数一律饱和归零。
+    #[test]
+    fn gapless_tail_excludes_dropped_samples() {
+        assert_eq!(tail_frames_after_drops(100_000, 0, 2, 60_000), 40_000);
+        assert_eq!(tail_frames_after_drops(100_000, 4_000, 2, 60_000), 38_000);
+        assert_eq!(tail_frames_after_drops(2_000, 4_000, 2, 60_000), 0);
+        assert_eq!(tail_frames_after_drops(100_000, 4_000, 0, 60_000), 36_000);
     }
 
     /// 「当前曲目」通知与通道断开退出：

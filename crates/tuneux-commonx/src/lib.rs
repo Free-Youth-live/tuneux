@@ -2,7 +2,7 @@
 //!
 //! 与「音频领域」无关、与「UI 呈现」无关、≥2 个发行版共用的应用机制。
 //! 三产品（tuneux / tuneux-fx / tuneux-max）共享；max 用 egui 自写呈现，
-//! 但目录浏览机制、键位解析、配置路径、媒体键事件这三类通用机制直接复用。
+//! 目录浏览、键位解析、配置路径、原子写与媒体键事件等通用机制直接复用。
 //!
 //! # 红线（红线以依赖图为事实，不靠文档自觉）
 //!
@@ -11,9 +11,8 @@
 //!   crossbeam-channel）。
 //! - **零 UI 依赖**：ratatui / crossterm / egui / image 严禁引入。
 //! - **零网络、零插件**。
-//! - **事实与策略构造注入**：音频扩展名清单、MPRIS 服务名与 identity、
-//!   keymap 合法动作与保留键集合，全部由调用方（发行版）作为参数传入；
-//!   本层只提供机制，不持有产品策略。
+//! - **事实与策略构造注入**：MPRIS 服务名与 identity、keymap 合法动作
+//!   与保留键集合等由调用方传入；本层只提供机制，不持有产品策略。
 //!
 //! # 模块
 //!
@@ -25,8 +24,8 @@
 //!   （服务名 / identity 构造注入，macOS 预留形状；仅 media-key feature
 //!   启用时编译，故不用链接语法）；
 //! - [`fs_browser`]：目录浏览的数据 / 导航内核（`Entry` / `FsBrowser` /
-//!   递归收集 / 符号链接环防护 / Windows 盘符与隐藏目录过滤）；
-//!   「什么算可播」经 [`fs_browser::FsBrowserConfig`] 注入，不依赖内核。
+//!   递归收集 / 符号链接环防护 / Windows 盘符与隐藏目录过滤）。
+//!   浏览器不按扩展名限制可见条目；播放列表准入由产品与媒体数据层负责。
 
 #![deny(missing_docs)]
 // 测试代码允许 unwrap：断言失败即测试失败，语义与生产路径不同
@@ -44,6 +43,7 @@ pub mod keymap;
 #[cfg(feature = "media-key")]
 pub mod media_key;
 pub mod path;
+pub mod save_warning;
 pub mod ui;
 
 pub use float::{sanitize_f32, sanitize_f64};
@@ -51,5 +51,6 @@ pub use fs_browser::FsBrowser;
 pub use gauge::{gauge_cells, GaugeCell, GaugeKind, NeedlePhys, GAUGE_MIN_H, GAUGE_MIN_W};
 pub use i18n::{build_i18n, scan_langs, I18n, LangTable};
 pub use keymap::{canonical_key_name, parse_key_desc, validate_keymap};
-pub use path::{is_writable, portable_path};
+pub use path::{atomic_write, cleanup_stale_temp, is_writable, portable_path, startup_cleanup};
+pub use save_warning::non_utf8_save_message;
 pub use ui::{FocusTarget, UiAction, UiMode, UiModel};

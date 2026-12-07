@@ -1,6 +1,6 @@
 //! # tuneux-pinx —— 插件宿主运行时
 //!
-//! 定位：插件系统与各发行版（tuneux-fx / 将来的 tuneux-max）之间的
+//! 定位：插件系统与各发行版（tuneux-fx / tuneux-max）之间的
 //! **能力总线**——只负责「定义与仲裁」，不负责「实现」：
 //!
 //! - 音频 / 数据能力：以薄适配调用 `tuneux-corex` / `tuneux-mediax`，不重写；

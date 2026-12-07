@@ -21,5 +21,7 @@ mod theme;
 mod ui;
 
 fn main() -> eframe::Result<()> {
+    // 启动时清理上次崩溃残留的本族临时件/探测件（程序目录与配置回退目录）。
+    tuneux_commonx::startup_cleanup("tuneux-max");
     shell::run()
 }

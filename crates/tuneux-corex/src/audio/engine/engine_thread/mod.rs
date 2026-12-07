@@ -1,6 +1,6 @@
 //! # 音频引擎线程实现
 //!
-//! 实现音频线程（持 cpal Stream）和常驻解码线程。
+//! 实现音频线程（持平台 OutputStream）和常驻解码线程。
 //!
 //! ## 数据流
 //!
@@ -9,7 +9,7 @@
 //!                                                        │
 //!                                            ringbuf（无锁 SPSC）
 //!                                                        │
-//! [音频线程]  cpal 回调：consumer.pop → 应用音量 → 喂设备
+//! [音频线程]  平台回调：consumer.pop → 应用音量与 DSP → 喂设备
 //!                          └ 累加 frames_played（进度）
 //! ```
 //!
@@ -26,7 +26,7 @@
 //!
 //! - [`audio_loop`]：音频线程主循环 + AudioCmd 命令分发
 //! - [`decoder_loop`]：解码线程主循环 + 文件加载 + 状态机测试
-//! - [`stream_builder`]：cpal 流构建/重建/直通（含实时回调）
+//! - [`stream_builder`]：平台流构建/重建/直通（含实时回调）
 //! - [`sample_utils`]：纯函数（通道适配、缓冲写入、频谱累加）
 
 mod audio_loop;
@@ -39,11 +39,10 @@ use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::StreamConfig;
 use crossbeam_channel::{Receiver, Sender};
 use ringbuf::{traits::*, HeapRb};
 
+use super::output::OutputBackend;
 use super::{AudioCmd, DecoderCmd, SharedState};
 
 use self::audio_loop::audio_loop;
@@ -63,6 +62,7 @@ type CurrentTrack = (std::path::PathBuf, Option<(f64, Option<f64>)>);
 /// 在调用线程内完成 cpal 设备初始化（可能失败需传播错误），
 /// 然后 spawn 两个后台线程。
 pub(super) fn spawn_threads(
+    backend: Box<dyn OutputBackend>,
     cmd_rx: Receiver<AudioCmd>,
     state: Arc<SharedState>,
     finished_tx: Sender<()>,
@@ -70,14 +70,10 @@ pub(super) fn spawn_threads(
     track_switched_tx: Sender<()>,
     close: Arc<AtomicBool>,
 ) -> Result<u32, Box<dyn std::error::Error>> {
-    // —— 初始化 cpal 输出设备 ——
-    let host = cpal::default_host();
-    let device = host.default_output_device().ok_or("找不到音频输出设备")?;
-
-    let supported = device.default_output_config()?;
-    let device_sample_rate = supported.sample_rate().0;
-    let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let device = backend.default_device()?;
+    let config = device.default_output_config()?;
+    let device_sample_rate = config.sample_rate;
+    let sample_format = config.sample_format;
     let device_channels = config.channels as usize;
 
     // —— 创建 ringbuf ——
@@ -131,7 +127,7 @@ pub(super) fn spawn_threads(
     // 音频 spawn 失败时补发 Exit 用：dec_cmd_tx 将被 move 进音频闭包。
     let dec_cmd_tx_err = dec_cmd_tx.clone();
 
-    // —— spawn 音频线程（持 consumer 与 cpal Stream）——
+    // —— spawn 音频线程（持 consumer 与平台 OutputStream）——
     // 栈余量 4MB：build_stream 帧含回调管线的栈上定长缓冲（FFT 环形缓冲等），
     // 默认 2MB 栈在管线结构体化后实测溢出（RUST 默认 spawned 线程栈偏小）；
     // 内存按页懒提交，余量不占常驻。
@@ -140,6 +136,7 @@ pub(super) fn spawn_threads(
         .stack_size(4 * 1024 * 1024)
         .spawn(move || {
             audio_loop(
+                backend,
                 device,
                 config,
                 sample_format,

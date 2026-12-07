@@ -23,6 +23,7 @@ use tuneux_corex::{
 use tuneux_mediax::lyrics::Lyrics;
 use tuneux_mediax::m3u;
 use tuneux_mediax::metadata::TrackMetadata;
+use tuneux_mediax::BarStyle;
 use tuneux_mediax::{NavOutcome, PlaylistCore, PlaylistItem, PlaylistState, SavedList};
 
 use std::collections::{HashMap, HashSet};
@@ -35,9 +36,6 @@ use crate::plugins::{self, PluginSet};
 use crate::theme;
 use crate::theme::Palette;
 use crate::ui;
-
-/// 元数据暖缓存每帧预算：至多读这么多未缓存曲目，避免大列表同步读盘冻结 UI。
-const METADATA_WARM_PER_FRAME: usize = 12;
 
 /// 频谱面板显示档位（循环切换：关 → 半屏 → 全屏）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +78,13 @@ enum LeftView {
     Cover,
 }
 
+/// 键盘焦点面板（Tab 切换；与 fx 基础层同语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPanel {
+    Browser,
+    Playlist,
+}
+
 /// 工作区视图状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ViewState {
@@ -106,6 +111,8 @@ enum Action {
     Quit,
     TogglePlay,
     Stop,
+    BookmarkAdd,
+    BookmarkList,
     Prev,
     Next,
     AddSelected,
@@ -124,7 +131,6 @@ enum Action {
     OpenCompressor,
     OpenPlugins,
     ReloadPlugins,
-    SetSkinTerminal,
     SetSkin(String),
     ToggleReplayGain,
     SetMedium(PlaybackMedium),
@@ -208,22 +214,35 @@ pub struct MaxApp {
     metadata: Option<TrackMetadata>,
     /// 播放列表曲目元数据缓存（path → 标签；标题列显示元数据标题而非文件名）。
     metadata_cache: HashMap<PathBuf, TrackMetadata>,
-    /// 元数据暖缓存是否仍有未读项（按帧预算推进，期间需持续重绘）。
-    metadata_warming: bool,
+    /// 目录遍历与标签读取在后台完成，结果流式合入播放列表。
+    scan_pool: tuneux_mediax::scan_pool::ScanPool,
+    metadata_pool: tuneux_mediax::metadata_pool::MetadataPool,
+    /// 已提交、尚未回填的路径；防止同文件多分轨或重复加入时重复读盘。
+    metadata_pending: HashSet<PathBuf>,
+    /// 本次运行中是否已提示过非 UTF-8 路径跳过，避免定期保存反复提示。
+    non_utf8_save_warned: bool,
     /// 浏览器键盘导航后把选中行滚入可视区（一次性，绘后清除）。
     browser_scroll_pending: bool,
     /// 播放列表起播/切曲后把当前行滚入可视区（一次性，绘后清除）。
     playlist_scroll_pending: bool,
     cover_texture: Option<egui::TextureHandle>,
+    /// 原始封面像素（宽、高、RGBA）；换肤时按当前皮肤重新映射，不重复读盘。
+    cover_rgba: Option<(usize, usize, Vec<u8>)>,
     lyrics: Option<Lyrics>,
     media_path: Option<PathBuf>,
     playlist_sel: usize,
+    /// 键盘焦点面板（Tab 切换；j/k/↑/↓/Home/End/Enter 按焦点路由）。
+    focus_panel: FocusPanel,
     position: f64,
     duration: f64,
+    /// 曲目波形包络（256 桶，随播放推进累积峰值）：状态栏字符进度条用。
+    track_envelope: Vec<f32>,
     playing: bool,
     view: ViewState,
     status: Option<(String, Instant)>,
     about_open: bool,
+    /// 当前曲目属性弹窗（`i` 键，与 fx 基础层同口径）。
+    properties_open: bool,
     browser_search: BrowserSearch,
     search_debounce: Option<Instant>,
     playlist_filter: String,
@@ -246,6 +265,10 @@ pub struct MaxApp {
     eq_open: bool,
     comp_open: bool,
     plugins_open: bool,
+    bookmarks_open: bool,
+    bookmark_sel: usize,
+    /// 下一次播放使用的书签偏移；起播后立即消费，避免污染后续普通续播。
+    bookmark_position: Option<f64>,
     last_save: Instant,
     last_title: String,
 }
@@ -266,6 +289,11 @@ impl MaxApp {
         // 越界 active 加载期钳制：PlaylistState 契约「越界启动时钳制」，
         // 否则 initial_items 落到空 legacy items、5 秒后 persist 覆盖已存列表。
         state.active = state.active.min(state.lists.len().saturating_sub(1));
+        // 加载期清洗：历史上经单文件入口混入的非音频条目（封面图等）
+        // 就地剔除。
+        for list in &mut state.lists {
+            list.items.retain(|item| is_playable_path(&item.path));
+        }
         let state_corrupt_msg = tuneux_commonx::config_status::corrupt_flash_msg(
             &state_status,
             &i18n.t("msg.state_corrupt"),
@@ -349,15 +377,19 @@ impl MaxApp {
             current,
             metadata: None,
             cover_texture: None,
+            cover_rgba: None,
             lyrics: None,
             media_path: None,
             playlist_sel,
+            focus_panel: FocusPanel::Browser,
             position: 0.0,
             duration: 0.0,
+            track_envelope: vec![0.0; 256],
             playing: false,
             view: ViewState::default(),
             status: None,
             about_open: false,
+            properties_open: false,
             browser_search: BrowserSearch::default(),
             search_debounce: None,
             playlist_filter: String::new(),
@@ -372,7 +404,10 @@ impl MaxApp {
             spectrum_peaks: SpectrumPeakHold::default(),
             collapsed_albums: HashSet::new(),
             metadata_cache: HashMap::new(),
-            metadata_warming: false,
+            scan_pool: tuneux_mediax::scan_pool::ScanPool::new(),
+            metadata_pool: tuneux_mediax::metadata_pool::MetadataPool::new(),
+            metadata_pending: HashSet::new(),
+            non_utf8_save_warned: false,
             browser_scroll_pending: false,
             playlist_scroll_pending: false,
             active_cue,
@@ -382,6 +417,9 @@ impl MaxApp {
             eq_open: false,
             comp_open: false,
             plugins_open: false,
+            bookmarks_open: false,
+            bookmark_sel: 0,
+            bookmark_position: None,
             last_save: Instant::now(),
             last_title: String::new(),
         };
@@ -419,6 +457,7 @@ impl MaxApp {
         self.media_path = current.clone();
         self.metadata = None;
         self.cover_texture = None;
+        self.cover_rgba = None;
         self.lyrics = None;
         let Some(path) = current else {
             return;
@@ -428,15 +467,8 @@ impl MaxApp {
             if let Some(image) =
                 tuneux_mediax::decode_cover_thumb(&cover.bytes, Some(&cover.mime), 640, 640)
             {
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width as usize, image.height as usize],
-                    &image.rgba,
-                );
-                self.cover_texture = Some(ctx.load_texture(
-                    "tuneux-max-cover",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                ));
+                self.cover_rgba = Some((image.width as usize, image.height as usize, image.rgba));
+                self.refresh_cover_texture(ctx);
             }
         }
         let lrc_path = path.with_extension("lrc");
@@ -450,6 +482,37 @@ impl MaxApp {
         self.metadata = Some(metadata);
     }
 
+    /// 用当前皮肤重新映射原始封面并更新 GPU 纹理。
+    fn refresh_cover_texture(&mut self, ctx: &egui::Context) {
+        let Some((width, height, rgba)) = &self.cover_rgba else {
+            self.cover_texture = None;
+            return;
+        };
+        let skin = theme::active_skin();
+        let mapped: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                let color = skin.as_ref().map_or_else(
+                    || {
+                        egui::Color32::from_rgba_unmultiplied(
+                            pixel[0], pixel[1], pixel[2], pixel[3],
+                        )
+                    },
+                    |skin| theme::cover_pixel(skin, pixel[0], pixel[1], pixel[2], pixel[3]),
+                );
+                [color.r(), color.g(), color.b(), color.a()]
+            })
+            .collect();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied([*width, *height], &mapped);
+        self.cover_texture = Some(ctx.load_texture(
+            "tuneux-max-cover",
+            color_image,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+
     /// 轮询音频引擎状态与错误。
     fn poll_engine(&mut self) {
         let (finished, failed, switched, error) = {
@@ -459,6 +522,27 @@ impl MaxApp {
             self.position = engine.position();
             self.duration = engine.duration();
             self.playing = engine.is_playing();
+            // 波形包络必须使用当前曲目的相对时间轴；CUE 分轨先减去起点，
+            // 再按区间长度分桶，不能把文件绝对位置直接除以区间长度。
+            let (wave_position, wave_duration) = self
+                .active_cue
+                .as_ref()
+                .map(|cue| cue_relative_progress(self.position, cue, self.duration))
+                .unwrap_or((self.position, self.duration));
+            if wave_duration > 0.0 {
+                let [wl, wr] = engine.waveform_lr();
+                let peak = wl
+                    .iter()
+                    .chain(wr.iter())
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                if peak > 0.001 {
+                    let bucket = ((wave_position / wave_duration) * 256.0) as usize;
+                    if bucket < self.track_envelope.len() {
+                        self.track_envelope[bucket] = self.track_envelope[bucket].max(peak);
+                    }
+                }
+            }
             (
                 engine.poll_finished().is_some(),
                 engine.poll_failed().is_some(),
@@ -513,6 +597,8 @@ impl MaxApp {
             self.flash("msg.empty_selection");
             return;
         };
+        // 切曲清波形包络（上一曲峰值不跨曲污染进度条）。
+        self.track_envelope.fill(0.0);
         if manual {
             self.playlist.jump_to(index);
             self.consecutive_failures = 0;
@@ -530,8 +616,10 @@ impl MaxApp {
             .engine
             .as_ref()
             .and_then(|engine| engine.take_measured_gain_db());
-        if let (Some(db), Some(path)) = (measured, self.current.clone()) {
-            self.replay_gain_cache.insert(path, db);
+        if self.active_cue.is_none() {
+            if let (Some(db), Some(path)) = (measured, self.current.clone()) {
+                self.replay_gain_cache.insert(path, db);
+            }
         }
     }
 
@@ -543,8 +631,10 @@ impl MaxApp {
         while engine.poll_track_switched().is_some() {}
         while engine.poll_finished().is_some() {}
         while engine.poll_failed().is_some() {}
-        if let (Some(db), Some(path)) = (stale_gain, self.current.clone()) {
-            self.replay_gain_cache.insert(path, db);
+        if self.active_cue.is_none() {
+            if let (Some(db), Some(path)) = (stale_gain, self.current.clone()) {
+                self.replay_gain_cache.insert(path, db);
+            }
         }
     }
 
@@ -560,7 +650,10 @@ impl MaxApp {
             .remove(&item.album.clone().unwrap_or_default());
         self.drain_residual_events();
         let metadata = TrackMetadata::from_file(&item.path);
-        let resume = if item.cue.is_some() {
+        let bookmark_position = self.bookmark_position.take().map(|value| value.max(0.0));
+        let resume = if let Some(position) = bookmark_position {
+            position
+        } else if item.cue.is_some() {
             0.0
         } else {
             tuneux_mediax::resume_secs(
@@ -575,7 +668,7 @@ impl MaxApp {
         if let Some(cue) = &item.cue {
             engine.send(AudioCmd::PlayRange {
                 path: item.path.clone(),
-                start_secs: cue.start_ms as f64 / 1000.0,
+                start_secs: cue.start_ms as f64 / 1000.0 + bookmark_position.unwrap_or(0.0),
                 end_secs: cue.end_ms.map(|ms| ms as f64 / 1000.0),
             });
         } else if resume > 0.5 {
@@ -586,12 +679,11 @@ impl MaxApp {
         } else {
             engine.send(AudioCmd::Play(item.path.clone()));
         }
-        let gain = self
-            .replay_gain_cache
-            .get(&item.path)
-            .copied()
-            .map(|db| 10f64.powf(db / 20.0) as f32)
-            .unwrap_or(1.0);
+        let gain = tuneux_mediax::replay_gain_for_item(
+            &self.replay_gain_cache,
+            &item.path,
+            item.cue.is_some(),
+        );
         engine.set_replay_gain(gain);
         self.current = Some(item.path.clone());
         self.active_cue = item.cue.as_ref().map(|cue| ActiveCue {
@@ -604,6 +696,109 @@ impl MaxApp {
         self.position = resume;
         self.playing = true;
         self.refresh_preload();
+    }
+
+    fn add_bookmark(&mut self) {
+        let Some(path) = self.current.clone() else {
+            self.flash("msg.no_current");
+            return;
+        };
+        let cue_start_ms = self
+            .playlist
+            .current_index()
+            .and_then(|index| self.playlist.items().get(index))
+            .and_then(|item| item.cue.as_ref().map(|cue| cue.start_ms));
+        let position = self.position.max(0.0);
+        let label = self
+            .active_cue
+            .as_ref()
+            .map(|cue| cue.title.clone())
+            .or_else(|| {
+                self.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.title.clone())
+            })
+            .or_else(|| {
+                path.file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| path.display().to_string());
+        let is_new = self
+            .state
+            .bookmarks
+            .add(&path, cue_start_ms, position, &label);
+        let key = if is_new {
+            "msg.bm_added"
+        } else {
+            "msg.bm_updated"
+        };
+        let seconds = format!("{position:.0}");
+        let message = self
+            .i18n
+            .t(key)
+            .replacen("{}", &label, 1)
+            .replacen("{}", &seconds, 1);
+        self.flash_text(message);
+        self.persist();
+    }
+
+    fn jump_bookmark(&mut self, index: usize) {
+        let Some(bookmark) = self.state.bookmarks.items.get(index).cloned() else {
+            self.flash("msg.bm_not_found");
+            return;
+        };
+        if !bookmark.path.is_file() {
+            self.flash("msg.bm_no_file");
+            return;
+        }
+        let matches = |item: &PlaylistItem| {
+            item.path == bookmark.path
+                && match bookmark.cue_start_ms {
+                    Some(start) => item.cue.as_ref().is_some_and(|cue| cue.start_ms == start),
+                    None => item.cue.is_none(),
+                }
+        };
+        let playlist_index = self.playlist.items().iter().position(matches).or_else(|| {
+            let (items, _, _) = self.expand_items(&bookmark.path);
+            self.add_items(items);
+            self.playlist.items().iter().position(matches)
+        });
+        let playlist_index = playlist_index.or_else(|| {
+            if bookmark.cue_start_ms.is_some() {
+                return None;
+            }
+            let metadata = TrackMetadata::from_file(&bookmark.path);
+            self.add_items(vec![PlaylistItem {
+                path: bookmark.path.clone(),
+                album: metadata.album,
+                track_number: metadata.track_number,
+                cue: None,
+            }]);
+            self.playlist.items().iter().position(matches)
+        });
+        let Some(playlist_index) = playlist_index else {
+            self.flash("msg.bm_not_found");
+            return;
+        };
+        self.bookmark_position = Some(bookmark.position_secs);
+        self.bookmarks_open = false;
+        self.play_index(playlist_index);
+        let message = self.i18n.t("msg.bm_jump").replace("{}", &bookmark.label);
+        self.flash_text(message);
+    }
+
+    fn remove_bookmark(&mut self, index: usize) {
+        if index >= self.state.bookmarks.items.len() {
+            self.flash("msg.bm_not_found");
+            return;
+        }
+        let bookmark = self.state.bookmarks.items.remove(index);
+        self.bookmark_sel = self
+            .bookmark_sel
+            .min(self.state.bookmarks.items.len().saturating_sub(1));
+        let message = self.i18n.t("msg.bm_deleted").replace("{}", &bookmark.label);
+        self.flash_text(message);
+        self.persist();
     }
 
     fn refresh_preload(&mut self) {
@@ -674,12 +869,11 @@ impl MaxApp {
             title: cue.title.clone(),
             performer: cue.performer.clone(),
         });
-        let gain = self
-            .replay_gain_cache
-            .get(&item.path)
-            .copied()
-            .map(|db| 10f64.powf(db / 20.0) as f32)
-            .unwrap_or(1.0);
+        let gain = tuneux_mediax::replay_gain_for_item(
+            &self.replay_gain_cache,
+            &item.path,
+            item.cue.is_some(),
+        );
         if let Some(engine) = &self.engine {
             engine.set_replay_gain(gain);
         }
@@ -738,6 +932,11 @@ impl MaxApp {
     /// 把一个文件展开为播放列表条目：`.cue` 文件按清单展开；整轨音频若同名
     /// `.cue` 存在也展开为分轨；否则单条。返回条目、跳过数和实际音频路径。
     fn expand_items(&self, path: &Path) -> (Vec<PlaylistItem>, usize, PathBuf) {
+        // 入口守卫：只接受可播路径（此前兜底分支把任意文件都包成条目
+        // ——封面图等非音频文件经单文件入口混入播放列表）。
+        if !is_playable_path(path) {
+            return (Vec::new(), 0, path.to_path_buf());
+        }
         if tuneux_commonx::fs_browser::is_cue_file(path) {
             return match tuneux_mediax::cue::cue_items_from_cue_file(path) {
                 Some((items, skipped, audio)) => (items, skipped, audio),
@@ -781,33 +980,90 @@ impl MaxApp {
         added
     }
 
-    /// 为播放列表中未缓存的曲目读元数据入缓存。
-    ///
-    /// **按帧预算**：每次至多读 [`METADATA_WARM_PER_FRAME`] 个未缓存项。
-    /// 旧实现一次性同步读全部缺失项——启动恢复大列表 / 目录批量加入时会在
-    /// UI 线程逐文件读盘，冻结界面数秒。改为每帧少量、逐帧推进（标题列先显
-    /// 文件名、暖缓存后回填元数据标题），与 fx / 基础版的后台分批口径一致。
-    /// 仍有未读项时置 `metadata_warming`，update 据此持续请求重绘。
+    /// 把缺失标签交给后台池；条目先显示文件名，结果到达后渐进回填。
     fn ensure_metadata_cache(&mut self) {
-        let mut missing: Vec<PathBuf> = Vec::new();
         for item in self.playlist.items() {
-            if !self.metadata_cache.contains_key(&item.path) {
-                missing.push(item.path.clone());
-                if missing.len() > METADATA_WARM_PER_FRAME {
-                    break;
+            if self.metadata_cache.contains_key(&item.path)
+                || !self.metadata_pending.insert(item.path.clone())
+            {
+                continue;
+            }
+            self.metadata_pool.submit(item.path.clone());
+        }
+    }
+
+    /// 每帧有界合入标签结果；热路径已经填入的当前曲数据不被覆盖。
+    fn drain_metadata_cache(&mut self) {
+        let mut drained = 0;
+        while drained < 64 {
+            let Some((path, metadata)) = self.metadata_pool.try_recv() else {
+                break;
+            };
+            self.metadata_pending.remove(&path);
+            self.metadata_cache.entry(path).or_insert(metadata);
+            drained += 1;
+        }
+    }
+
+    /// 有界合入后台扫描结果；大列表分批出现，错误不因批量导入被吞掉。
+    fn drain_scan_results(&mut self) {
+        let mut budget = 64usize;
+        while budget > 0 {
+            match self.scan_pool.try_recv() {
+                Some(tuneux_mediax::scan_pool::ScanEvent::Items(batch)) => {
+                    budget = budget.saturating_sub(batch.len().max(1));
+                    self.add_items(batch);
                 }
+                Some(tuneux_mediax::scan_pool::ScanEvent::CueError { path, message }) => {
+                    self.flash_text(format!("{}：{message}", path.display()));
+                    budget -= 1;
+                }
+                None => break,
             }
         }
-        let more = missing.len() > METADATA_WARM_PER_FRAME;
-        for path in missing.into_iter().take(METADATA_WARM_PER_FRAME) {
-            self.metadata_cache
-                .insert(path.clone(), TrackMetadata::from_file(&path));
+    }
+
+    /// 导入 M3U；replace=true 时先停止并清空当前列表，否则追加并按轨去重。
+    fn import_m3u(&mut self, path: &Path, replace: bool) -> Result<usize, String> {
+        let paths = m3u::read_paths(path)?;
+        if replace {
+            self.stop();
+            self.playlist.clear();
+            self.current = None;
+            self.resume_pending = false;
         }
-        self.metadata_warming = more;
+        let mut added = 0;
+        for resolved in paths {
+            let (items, _, _) = self.expand_items(&resolved);
+            added += self.add_items(items);
+        }
+        Ok(added)
+    }
+
+    fn report_m3u_result(&mut self, result: Result<usize, String>) {
+        match result {
+            Ok(added) => {
+                let prefix = self.i18n.t("msg.m3u_loaded").into_owned();
+                self.flash_text(format!("{prefix}：{added}"));
+            }
+            Err(error) => {
+                let prefix = self.i18n.t("msg.load_fail").into_owned();
+                self.flash_text(format!("{prefix}：{error}"));
+            }
+        }
+    }
+
+    fn replace_playlist_m3u(&mut self, path: &Path) {
+        let result = self.import_m3u(path, true);
+        self.report_m3u_result(result);
     }
 
     /// 加入并播放一个文件（CUE 展开后从第一轨开始）。
     fn add_and_play(&mut self, path: &Path) {
+        if tuneux_commonx::fs_browser::is_m3u_file(path) {
+            self.replace_playlist_m3u(path);
+            return;
+        }
         let (items, skipped, audio_path) = self.expand_items(path);
         if items.is_empty() {
             self.flash("msg.cue_invalid");
@@ -859,14 +1115,22 @@ impl MaxApp {
             self.flash("msg.empty_selection");
             return;
         };
-        if let Entry::File { path, .. } = entry {
-            self.add_path(&path);
+        // 与 fx 同口径：选中文件 → 加文件（CUE/M3U 展开）；选中目录 →
+        // 递归加入目录下全部音频（此前目录分支缺失，按 a 无任何反应）。
+        match entry {
+            Entry::File { path, .. } => self.add_path(&path),
+            Entry::Dir { path, .. } => self.add_dir_recursive(&path),
         }
     }
 
     /// 加入一个文件（CUE 展开、去重）并提示结果。快捷键 a / 右键「加入」/
     /// 拖拽落地共用同一口径。
     fn add_path(&mut self, path: &Path) {
+        if tuneux_commonx::fs_browser::is_m3u_file(path) {
+            let result = self.import_m3u(path, false);
+            self.report_m3u_result(result);
+            return;
+        }
         let (items, skipped, _audio_path) = self.expand_items(path);
         if items.is_empty() {
             self.flash("msg.cue_invalid");
@@ -883,31 +1147,11 @@ impl MaxApp {
         }
     }
 
-    /// 递归加入一个目录下的全部音频文件（右键「加入文件夹」/ 拖拽目录）。
+    /// 后台递归加入目录；遍历、CUE/M3U 展开与标签读取均不在 UI 线程执行。
     fn add_dir_recursive(&mut self, path: &Path) {
-        let (entries, _truncated) = collect_recursive_entries(
-            path,
-            FsBrowserConfig {
-                audio_exts: KNOWN_AUDIO_EXTS,
-            },
-        );
-        let mut items = Vec::new();
-        for entry in entries {
-            if let Entry::File { path: file, .. } = entry {
-                let (expanded, _skipped, _audio) = self.expand_items(&file);
-                items.extend(expanded);
-            }
-        }
-        if items.is_empty() {
-            self.flash("msg.empty_selection");
-            return;
-        }
-        let added = self.add_items(items);
-        if added > 0 {
-            self.flash("msg.added");
-        } else {
-            self.flash("msg.already_added");
-        }
+        let prefix = self.i18n.t("msg.scan_dir").into_owned();
+        self.flash_text(format!("{prefix}：{}", path.display()));
+        self.scan_pool.submit(path.to_path_buf());
     }
 
     /// 移除指定下标（右键「移除」）；移除的是当前播放项则停播。
@@ -927,6 +1171,7 @@ impl MaxApp {
                 self.current = None;
                 self.resume_pending = false;
             }
+            self.refresh_preload();
         }
     }
 
@@ -1071,6 +1316,7 @@ impl MaxApp {
     }
 
     fn clear_playlist(&mut self) {
+        self.scan_pool.reset();
         self.playlist.clear();
         self.playlist_sel = 0;
         self.stop();
@@ -1155,8 +1401,11 @@ impl MaxApp {
             .collect()
     }
 
-    /// 轮询系统媒体键：回灌播放状态/标题，并按动作分派。
+    /// 轮询系统媒体键：启用时回灌播放状态/标题并分派事件；禁用时保持监听句柄但不动作。
     fn poll_media_keys(&mut self) {
+        if !self.cfg.media_keys_enabled {
+            return;
+        }
         let events = {
             let Some(handle) = &self.media_keys else {
                 return;
@@ -1332,33 +1581,7 @@ impl MaxApp {
                     }
                 }
             }
-            Ok(Command::LoadM3u(path)) => match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let paths = m3u::parse(&text);
-                    let base = path.parent().unwrap_or(Path::new(""));
-                    // 先 stop（保存当前曲断点），再清列表/当前曲。
-                    self.stop();
-                    self.playlist.clear();
-                    self.current = None;
-                    self.resume_pending = false;
-                    let mut added = 0;
-                    for entry in paths {
-                        let resolved = if entry.is_absolute() {
-                            entry
-                        } else {
-                            base.join(entry)
-                        };
-                        let (items, _, _) = self.expand_items(&resolved);
-                        added += self.add_items(items);
-                    }
-                    let prefix = self.i18n.t("msg.m3u_loaded").into_owned();
-                    self.flash_text(format!("{prefix}：{added}"));
-                }
-                Err(error) => {
-                    let prefix = self.i18n.t("msg.open_failed").into_owned();
-                    self.flash_text(format!("{prefix}：{error}"));
-                }
-            },
+            Ok(Command::LoadM3u(path)) => self.replace_playlist_m3u(&path),
             Err(message) => self.flash_text(message),
         }
     }
@@ -1366,34 +1589,47 @@ impl MaxApp {
     fn toggle_media_keys(&mut self) {
         self.cfg.media_keys_enabled = !self.cfg.media_keys_enabled;
         if self.cfg.media_keys_enabled {
-            // Windows 下钩子线程无停止通道、阻塞至进程退出：重复开启不得
-            // 再 spawn（否则累积多个全局键盘钩子）。
             if self.media_keys.is_none() {
                 self.media_keys =
                     spawn_media_key_listener("org.mpris.MediaPlayer2.tuneux-max", "tuneux-max");
             }
             self.flash("msg.media_keys_on");
         } else {
-            self.media_keys = None;
+            // 监听线程没有停止通道：句柄常驻，开关只关闭事件分派。
+            // 丢弃句柄后重开会累积系统钩子或造成 MPRIS 注册竞争。
             self.flash("msg.media_keys_off");
         }
         config::save(&self.cfg);
     }
 
-    /// 应用配置记录的皮肤（按名匹配；缺失时回落清单首项「终端原生」，
-    /// 无皮肤清单则回落跟随系统深浅色的终端原生视觉）。
-    fn apply_configured_skin(&self, ctx: &egui::Context) {
-        let selected = self
-            .plugins
+    /// 当前应生效的皮肤：与 fx 同名同序，未知项或缺件时回落内置藏青。
+    fn configured_skin(&self) -> theme::Skin {
+        if self.cfg.skin == theme::NAVY_NAME {
+            return theme::Skin::navy();
+        }
+        self.plugins
             .skins
             .iter()
             .find(|loaded| loaded.name == self.cfg.skin)
-            .or_else(|| self.plugins.skins.first());
-        if let Some(loaded) = selected {
-            theme::apply_skin(ctx, &loaded.skin);
-        } else {
-            theme::apply(ctx);
-        }
+            .or_else(|| {
+                (self.cfg.skin.is_empty() || self.cfg.skin == "终端原生")
+                    .then(|| {
+                        self.plugins
+                            .skins
+                            .iter()
+                            .find(|loaded| loaded.name == "终端原生")
+                    })
+                    .flatten()
+            })
+            .map(|loaded| loaded.skin.clone())
+            .unwrap_or_else(theme::Skin::navy)
+    }
+
+    /// 应用配置记录的皮肤，并按新皮肤即时重建封面纹理。
+    fn apply_configured_skin(&mut self, ctx: &egui::Context) {
+        let skin = self.configured_skin();
+        theme::apply_skin(ctx, &skin);
+        self.refresh_cover_texture(ctx);
     }
 
     /// 重载全部插件（释放旧槽位后重新验签装载）。
@@ -1412,12 +1648,6 @@ impl MaxApp {
             .filter(|index| *index < self.plugins.visuals.len());
         self.apply_configured_skin(ctx);
         self.flash("msg.plugins_reloaded");
-    }
-
-    fn select_default_skin(&mut self, ctx: &egui::Context) {
-        self.cfg.skin = "终端原生".to_string();
-        self.apply_configured_skin(ctx);
-        config::save(&self.cfg);
     }
 
     /// 选择并应用指定皮肤（按名持久化，重启 / 重载后恢复同一选择）。
@@ -1546,8 +1776,12 @@ impl MaxApp {
                 let mut threshold = params.threshold();
                 if ui
                     .add(
-                        egui::Slider::new(&mut threshold, -60.0..=0.0)
-                            .text(i18n.t("comp.threshold").into_owned()),
+                        egui::Slider::new(
+                            &mut threshold,
+                            tuneux_corex::COMP_THRESHOLD_MIN_DB
+                                ..=tuneux_corex::COMP_THRESHOLD_MAX_DB,
+                        )
+                        .text(i18n.t("comp.threshold").into_owned()),
                     )
                     .changed()
                 {
@@ -1556,8 +1790,11 @@ impl MaxApp {
                 let mut ratio = params.ratio();
                 if ui
                     .add(
-                        egui::Slider::new(&mut ratio, 1.0..=20.0)
-                            .text(i18n.t("comp.ratio").into_owned()),
+                        egui::Slider::new(
+                            &mut ratio,
+                            tuneux_corex::COMP_RATIO_MIN..=tuneux_corex::COMP_RATIO_MAX,
+                        )
+                        .text(i18n.t("comp.ratio").into_owned()),
                     )
                     .changed()
                 {
@@ -1566,8 +1803,11 @@ impl MaxApp {
                 let mut attack = params.attack_ms();
                 if ui
                     .add(
-                        egui::Slider::new(&mut attack, 1.0..=200.0)
-                            .text(i18n.t("comp.attack").into_owned()),
+                        egui::Slider::new(
+                            &mut attack,
+                            tuneux_corex::COMP_ATTACK_MIN_MS..=tuneux_corex::COMP_ATTACK_MAX_MS,
+                        )
+                        .text(i18n.t("comp.attack").into_owned()),
                     )
                     .changed()
                 {
@@ -1576,8 +1816,11 @@ impl MaxApp {
                 let mut release = params.release_ms();
                 if ui
                     .add(
-                        egui::Slider::new(&mut release, 10.0..=1000.0)
-                            .text(i18n.t("comp.release").into_owned()),
+                        egui::Slider::new(
+                            &mut release,
+                            tuneux_corex::COMP_RELEASE_MIN_MS..=tuneux_corex::COMP_RELEASE_MAX_MS,
+                        )
+                        .text(i18n.t("comp.release").into_owned()),
                     )
                     .changed()
                 {
@@ -1586,8 +1829,11 @@ impl MaxApp {
                 let mut makeup = params.makeup();
                 if ui
                     .add(
-                        egui::Slider::new(&mut makeup, 0.0..=24.0)
-                            .text(i18n.t("comp.makeup").into_owned()),
+                        egui::Slider::new(
+                            &mut makeup,
+                            tuneux_corex::COMP_MAKEUP_MIN_DB..=tuneux_corex::COMP_MAKEUP_MAX_DB,
+                        )
+                        .text(i18n.t("comp.makeup").into_owned()),
                     )
                     .changed()
                 {
@@ -1606,6 +1852,67 @@ impl MaxApp {
             });
         if shown.is_none() || close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.comp_open = false;
+        }
+    }
+
+    /// 书签列表：鼠标选择/双击跳转，或用方向键、Enter、D/Delete 操作。
+    fn draw_bookmarks_dialog(&mut self, ctx: &egui::Context) {
+        if !self.bookmarks_open {
+            return;
+        }
+        let i18n = &self.i18n;
+        let bookmarks = &self.state.bookmarks.items;
+        let mut selected = self.bookmark_sel;
+        let mut close = false;
+        let mut jump = None;
+        let mut remove = None;
+        let shown = ui::dialog::dialog(i18n.t("panel.bookmarks").into_owned())
+            .collapsible(false)
+            .min_width(520.0)
+            .show(ctx, |ui| {
+                if bookmarks.is_empty() {
+                    ui.label(i18n.t("msg.bm_empty").into_owned());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (index, bookmark) in bookmarks.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let text = format!(
+                                        "{} · {} · {}",
+                                        bookmark.label,
+                                        fmt_time(bookmark.position_secs),
+                                        bookmark.path.display()
+                                    );
+                                    let response = ui.selectable_label(selected == index, text);
+                                    if response.clicked() {
+                                        selected = index;
+                                    }
+                                    if response.double_clicked() {
+                                        jump = Some(index);
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        remove = Some(index);
+                                    }
+                                });
+                            }
+                        });
+                }
+                ui.separator();
+                ui.label(i18n.t("msg.bm_hint").into_owned());
+                if ui.button(i18n.t("common.close").into_owned()).clicked() {
+                    close = true;
+                }
+            });
+        self.bookmark_sel = selected;
+        if shown.is_none() || close {
+            self.bookmarks_open = false;
+        }
+        if let Some(index) = remove {
+            self.remove_bookmark(index);
+        }
+        if let Some(index) = jump {
+            self.jump_bookmark(index);
         }
     }
 
@@ -1693,8 +2000,36 @@ impl MaxApp {
             }
             return;
         }
+        if self.bookmarks_open {
+            let count = self.state.bookmarks.items.len();
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.bookmarks_open = false;
+            } else if ctx.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+                self.bookmark_sel = self.bookmark_sel.saturating_sub(1);
+            } else if ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+                self.bookmark_sel = (self.bookmark_sel + 1).min(count.saturating_sub(1));
+            } else if ctx.input(|input| input.key_pressed(egui::Key::Enter)) && count > 0 {
+                self.jump_bookmark(self.bookmark_sel.min(count - 1));
+            } else if ctx.input(|input| {
+                input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::D)
+            }) && count > 0
+            {
+                self.remove_bookmark(self.bookmark_sel.min(count - 1));
+            }
+            return;
+        }
         // 文本输入态不触发全局快捷键；搜索框的 Enter 只激活当前结果。
-        if ctx.wants_keyboard_input() && !ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        // 但**空的常驻搜索框**不算输入态：它始终持有焦点，若据此拦截，
+        // 所有字母快捷键（a/b/c/l/v…）都会被吞——fx 的搜索框按 `/` 才唤起，
+        // max 的常驻搜索框只有在有查询文本或 Esc 时才接管键盘。
+        let search_typed = self.browser_search.active();
+        // 搜索框持焦（即使查询为空）即视为文本输入态：输入会话由 Esc 结束，
+        // 期间不触发全局字母快捷键，避免「输入字符同时触发动作」双响应。
+        let search_focused = self.browser_search.input_focus;
+        let other_text_input = ctx.wants_keyboard_input() && !self.browser_search.input_focus;
+        if (search_typed || search_focused || other_text_input)
+            && !ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
             if self.browser_search.active() && self.browser_search.input_focus {
                 if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
                     self.activate_browser_search_result(self.browser_search.selected);
@@ -1724,12 +2059,22 @@ impl MaxApp {
             if repeat {
                 continue;
             }
-            // 保留键：Ctrl/Cmd+Q 退出，不受 keymap 覆盖。
-            if key == egui::Key::Q && (modifiers.ctrl || modifiers.command) {
+            // 保留键：Ctrl/Cmd+Q 与 Ctrl+C 退出（与 fx 基础层同口径），不受 keymap 覆盖。
+            if (key == egui::Key::Q || key == egui::Key::C) && (modifiers.ctrl || modifiers.command)
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 continue;
             }
-            // 自定义键位优先于内置默认。
+            // 书签使用显式组合键，避免占用浏览器默认 b 键；macOS 同样接受 Cmd。
+            if key == egui::Key::B && (modifiers.ctrl || modifiers.command) && !modifiers.alt {
+                if modifiers.shift {
+                    self.bookmarks_open = true;
+                } else {
+                    self.add_bookmark();
+                }
+                continue;
+            }
+            // 其它按键的自定义映射优先于内置单键默认；退出与书签保留组合键除外。
             if let Some(desc) = key_desc(key, modifiers) {
                 let action = self
                     .cfg
@@ -1745,12 +2090,47 @@ impl MaxApp {
                 continue;
             }
             match key {
+                egui::Key::Tab => {
+                    self.focus_panel = match self.focus_panel {
+                        FocusPanel::Browser => FocusPanel::Playlist,
+                        FocusPanel::Playlist => FocusPanel::Browser,
+                    };
+                }
+                egui::Key::Home => match self.focus_panel {
+                    FocusPanel::Browser => {
+                        self.browser.move_to_top();
+                        self.browser_scroll_pending = true;
+                    }
+                    FocusPanel::Playlist => {
+                        self.playlist_sel = 0;
+                        self.playlist_scroll_pending = true;
+                    }
+                },
+                egui::Key::End => match self.focus_panel {
+                    FocusPanel::Browser => {
+                        self.browser.move_to_bottom();
+                        self.browser_scroll_pending = true;
+                    }
+                    FocusPanel::Playlist => {
+                        self.playlist_sel = self.playlist.len().saturating_sub(1);
+                        self.playlist_scroll_pending = true;
+                    }
+                },
                 egui::Key::Space => self.toggle_play(),
                 egui::Key::Enter => {
                     if self.browser_search.active() {
                         self.activate_browser_search_result(self.browser_search.selected);
                     } else {
-                        self.activate_browser_entry(self.browser.selected());
+                        match self.focus_panel {
+                            FocusPanel::Browser => {
+                                self.activate_browser_entry(self.browser.selected())
+                            }
+                            FocusPanel::Playlist => {
+                                if self.playlist_sel < self.playlist.len() {
+                                    self.play_index(self.playlist_sel);
+                                }
+                            }
+                        }
                     }
                 }
                 egui::Key::ArrowUp | egui::Key::K => {
@@ -1758,18 +2138,36 @@ impl MaxApp {
                         self.browser_search.selected =
                             self.browser_search.selected.saturating_sub(1);
                     } else {
-                        self.browser.move_up();
+                        match self.focus_panel {
+                            FocusPanel::Browser => {
+                                self.browser.move_up();
+                                self.browser_scroll_pending = true;
+                            }
+                            FocusPanel::Playlist => {
+                                self.playlist_sel = self.playlist_sel.saturating_sub(1);
+                                self.playlist_scroll_pending = true;
+                            }
+                        }
                     }
-                    self.browser_scroll_pending = true;
                 }
                 egui::Key::ArrowDown | egui::Key::J => {
                     if self.browser_search.active() {
                         let max = self.browser_search.results.len().saturating_sub(1);
                         self.browser_search.selected = (self.browser_search.selected + 1).min(max);
                     } else {
-                        self.browser.move_down();
+                        match self.focus_panel {
+                            FocusPanel::Browser => {
+                                self.browser.move_down();
+                                self.browser_scroll_pending = true;
+                            }
+                            FocusPanel::Playlist => {
+                                let max = self.playlist.len().saturating_sub(1);
+                                self.playlist_sel = (self.playlist_sel + 1).min(max);
+                                self.playlist_scroll_pending = true;
+                            }
+                        }
                     }
-                    self.browser_scroll_pending = true;
+                    self.browser_scroll_pending = self.focus_panel == FocusPanel::Browser;
                 }
                 egui::Key::Backspace => self.browser_go_parent(),
                 egui::Key::Delete | egui::Key::D => self.remove_selected(),
@@ -1802,6 +2200,7 @@ impl MaxApp {
                 egui::Key::V => self.view.spectrum = self.view.spectrum.next(),
                 egui::Key::Questionmark => self.about_open = !self.about_open,
                 egui::Key::Slash if modifiers.shift => self.about_open = true,
+                egui::Key::I => self.properties_open = !self.properties_open,
                 egui::Key::Slash => {
                     self.view.left = LeftView::Browser;
                     self.search_focus = true;
@@ -1812,6 +2211,9 @@ impl MaxApp {
                     self.command_focus = true;
                 }
                 egui::Key::Escape => {
+                    if self.properties_open {
+                        self.properties_open = false;
+                    }
                     self.browser_search.query.clear();
                     self.browser_search.results.clear();
                     self.browser_search.job = None;
@@ -1828,6 +2230,13 @@ impl MaxApp {
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::TogglePlay => self.toggle_play(),
             Action::Stop => self.stop(),
+            Action::BookmarkAdd => self.add_bookmark(),
+            Action::BookmarkList => {
+                self.bookmarks_open = true;
+                self.bookmark_sel = self
+                    .bookmark_sel
+                    .min(self.state.bookmarks.items.len().saturating_sub(1));
+            }
             Action::Prev => {
                 self.prev_track();
             }
@@ -1859,7 +2268,6 @@ impl MaxApp {
             Action::OpenCompressor => self.comp_open = true,
             Action::OpenPlugins => self.plugins_open = true,
             Action::ReloadPlugins => self.reload_plugins(ctx),
-            Action::SetSkinTerminal => self.select_default_skin(ctx),
             Action::SetSkin(name) => self.select_skin(ctx, &name),
             Action::ToggleReplayGain => self.toggle_replay_gain(),
             Action::SetMedium(medium) => self.apply_medium(medium),
@@ -1934,7 +2342,16 @@ impl MaxApp {
         self.replay_gain_cache.retain(|path, _| path.exists());
         state.replay_gain = self.replay_gain_cache.clone();
         self.state = state.clone();
-        config::save_state(&state);
+        if let Ok(skipped) = config::save_state(&state) {
+            if skipped > 0 && !self.non_utf8_save_warned {
+                let message = self
+                    .i18n
+                    .t("msg.m3u_skipped")
+                    .replace("{}", &skipped.to_string());
+                self.flash_text(message);
+                self.non_utf8_save_warned = true;
+            }
+        }
     }
 
     /// 顶部三栏条：当前曲目 60% / 三桶频段 15% / 电平表 25%。
@@ -1951,109 +2368,79 @@ impl MaxApp {
             .as_ref()
             .map(|engine| engine.level_lr())
             .unwrap_or((0.0, 0.0));
-        let (title, artist, album, tech) = self.track_info_lines();
-        let progress = if self.duration > 0.0 {
-            (self.position / self.duration).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let time_text = format!("{} / {}", fmt_time(self.position), fmt_time(self.duration));
-        let state_text = if self.playing {
-            i18n.t("play.playing").into_owned()
-        } else if self.position > 0.0 {
-            i18n.t("play.paused").into_owned()
-        } else {
-            i18n.t("play.stopped").into_owned()
-        };
+        let bitstream = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.status().bitstream)
+            .unwrap_or(false);
         egui::TopBottomPanel::top("top_strip")
-            .exact_height(104.0)
+            .exact_height(118.0)
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                let width = ui.available_width();
-                ui.horizontal(|ui| {
-                    let w1 = (width * 0.60).max(200.0);
-                    let w2 = (width * 0.15).max(80.0);
-                    let w3 = (width - w1 - w2 - 16.0).max(120.0);
-                    column(ui, w1, |ui| {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .monospace()
-                                .color(palette.fg)
-                                .size(16.0),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("{artist}    {album}"))
-                                .monospace()
-                                .color(palette.dim),
-                        );
-                        ui.label(egui::RichText::new(tech).monospace().color(palette.dim));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(state_text)
-                                    .monospace()
-                                    .color(palette.dim),
-                            );
-                            ui.label(
-                                egui::RichText::new(time_text)
-                                    .monospace()
-                                    .color(palette.dim),
-                            );
-                        });
-                        ui.add(
-                            egui::ProgressBar::new(progress)
-                                .desired_width(ui.available_width().max(10.0))
-                                .text(""),
-                        );
-                    });
-                    column(ui, w2, |ui| {
-                        ui.label(
-                            egui::RichText::new(i18n.t("panel.bands").into_owned())
-                                .monospace()
-                                .color(palette.dim),
-                        );
-                        let size = ui.available_size();
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        // 三桶频段（与 fx 同语义）：高在上 / 中 / 低在下，
-                        // 每桶取最大值、按桶配色，横向能量条呈现。
-                        let maxima = band_maxima(&spectrum);
-                        let rows = [
-                            (
-                                i18n.t("spectrum.high").into_owned(),
-                                maxima[2],
-                                palette.band_high,
-                            ),
-                            (
-                                i18n.t("spectrum.mid").into_owned(),
-                                maxima[1],
-                                palette.band_mid,
-                            ),
-                            (
-                                i18n.t("spectrum.low").into_owned(),
-                                maxima[0],
-                                palette.band_low,
-                            ),
-                        ];
-                        paint_bands(ui, rect, &rows, palette);
-                    });
-                    column(ui, w3, |ui| {
-                        ui.label(
-                            egui::RichText::new(i18n.t("panel.level").into_owned())
-                                .monospace()
-                                .color(palette.dim),
-                        );
-                        let size = ui.available_size();
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        let half = rect.height() / 2.0;
-                        let left_rect =
-                            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), half));
-                        let right_rect = egui::Rect::from_min_size(
-                            rect.min + egui::vec2(0.0, half),
-                            egui::vec2(rect.width(), half),
-                        );
-                        paint_meter(ui, left_rect, "L", levels.0, palette);
-                        paint_meter(ui, right_rect, "R", levels.1, palette);
-                    });
-                });
+                let rect = ui.max_rect().shrink(4.0);
+                let width = rect.width();
+                // 三列宽度：左 60%、中 15%（限 70..=140）、右吃剩余。
+                let w1 = (width * 0.60).clamp(160.0, width - 160.0);
+                let w2 = (width * 0.15).clamp(70.0, 140.0);
+                let gap = 6.0;
+                let left = egui::Rect::from_min_size(rect.min, egui::vec2(w1, rect.height()));
+                let mid = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(w1 + gap, 0.0),
+                    egui::vec2(w2, rect.height()),
+                );
+                let right = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(w1 + gap + w2 + gap, 0.0),
+                    egui::vec2((width - w1 - w2 - gap * 2.0).max(70.0), rect.height()),
+                );
+                let seed = ctx.cumulative_frame_nr();
+                let (title, artist, album, tech) = self.track_info_lines();
+                // 左栏：当前曲目（边框 + 标题 + 四行；标题独占顶行，内容区
+                // 从标题下缘起——标题与 [播] 状态前缀不再同一行）。
+                paint_track_panel(
+                    ui,
+                    left,
+                    palette,
+                    i18n,
+                    self.playing,
+                    bitstream,
+                    &title,
+                    &artist,
+                    &album,
+                    &tech,
+                );
+                // 中栏：三桶频段（边框 + 标题 + 三行字符条，与 fx 同款）。
+                let band_inner = paint_bordered_panel(ui, mid, i18n.t("panel.bands"), palette);
+                let maxima = band_maxima(&spectrum);
+                let rows = [
+                    (
+                        i18n.t("spectrum.high").into_owned(),
+                        maxima[2],
+                        palette.band_high,
+                    ),
+                    (
+                        i18n.t("spectrum.mid").into_owned(),
+                        maxima[1],
+                        palette.band_mid,
+                    ),
+                    (
+                        i18n.t("spectrum.low").into_owned(),
+                        maxima[0],
+                        palette.band_low,
+                    ),
+                ];
+                paint_bands(ui, band_inner, &rows, palette, seed);
+                // 右栏：电平表（边框 + 标题 + L/R 两行字符条，与 fx 同款）。
+                let meter_inner = paint_bordered_panel(ui, right, i18n.t("panel.level"), palette);
+                let half = meter_inner.height() / 2.0;
+                let left_rect = egui::Rect::from_min_size(
+                    meter_inner.min,
+                    egui::vec2(meter_inner.width(), half),
+                );
+                let right_rect = egui::Rect::from_min_size(
+                    meter_inner.min + egui::vec2(0.0, half),
+                    egui::vec2(meter_inner.width(), half),
+                );
+                paint_meter(ui, left_rect, "L", levels.0, palette, seed);
+                paint_meter(ui, right_rect, "R", levels.1, palette, seed);
             });
     }
 
@@ -2109,11 +2496,7 @@ impl MaxApp {
             .map(|engine| engine.spectrum_lr())
             .unwrap_or([[0.0f32; N_BANDS]; 2]);
         let height = (ctx.screen_rect().height() * self.view.spectrum.height_ratio()).max(140.0);
-        let label = format!(
-            "{} · {}",
-            i18n.t("panel.spectrum").into_owned(),
-            i18n.t(self.view.spectrum.label_key()).into_owned()
-        );
+        let label = i18n.t("panel.spectrum").into_owned();
         let visual_active = self.visual_index.is_some();
         let visual_text = self.visual_text.clone();
         let visual_none = i18n.t("plugin.none").into_owned();
@@ -2222,10 +2605,13 @@ impl MaxApp {
                     if ui.button(self.i18n.t("browser.up").into_owned()).clicked() {
                         go_parent = true;
                     }
-                    ui.label(
-                        egui::RichText::new(browser_title.clone())
-                            .monospace()
-                            .color(palette.dim),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(browser_title.clone())
+                                .monospace()
+                                .color(palette.dim),
+                        )
+                        .truncate(),
                     );
                 });
                 ui.horizontal(|ui| {
@@ -2247,6 +2633,15 @@ impl MaxApp {
                         focus_pending = false;
                     }
                     self.browser_search.input_focus = response.has_focus();
+                    // 输入会话持续到 Esc：此前「空查询框不保留焦点」会在 `/` 唤起
+                    // 的同一帧把焦点让渡掉，关键字根本无法输入。
+                    // 字母快捷键的吞键风险改由 handle_shortcuts 的 input_focus 分流覆盖。
+                    if response.has_focus()
+                        && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        response.surrender_focus();
+                        self.browser_search.input_focus = false;
+                    }
                     if response.changed() {
                         query_changed = true;
                     }
@@ -2548,7 +2943,9 @@ impl MaxApp {
             });
         }
         let sequences = playlist_rows::track_sequences(&self.playlist, effective_view);
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let playlist_frame = egui::Frame::central_panel(&ctx.style()).fill(palette.bg);
+        let playlist_panel = egui::CentralPanel::default().frame(playlist_frame);
+        playlist_panel.show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -2570,11 +2967,18 @@ impl MaxApp {
                     *action = Action::ClearPlaylist;
                 }
                 let filter_width = ui.available_width().clamp(60.0, 200.0);
-                ui.add(
+                let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.playlist_filter)
                         .hint_text(i18n.t("playlist.filter").into_owned())
                         .desired_width(filter_width),
                 );
+                // 过滤框焦点持续到 Esc（口径同浏览器搜索框）：空框同帧让渡会使
+                // 点击聚焦后无法输入任何字符。
+                if filter_resp.has_focus()
+                    && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+                {
+                    filter_resp.surrender_focus();
+                }
             });
             ui.separator();
             // 拖拽放置区：浏览器条目拖到此处即加入（空列表也可放置）。
@@ -2743,8 +3147,17 @@ impl MaxApp {
         let media_keys_enabled = self.cfg.media_keys_enabled;
         let plugins = &self.plugins;
         let visual_index = self.visual_index;
-        let skin_name = self.cfg.skin.clone();
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        let skin_name = self.configured_skin().name;
+        let palette = Palette::current(ctx);
+        let menu_panel = egui::TopBottomPanel::top("menu_bar")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.menu_bg));
+        menu_panel.show(ctx, |ui| {
+            ui.style_mut().visuals.window_fill = palette.menu_bg;
+            ui.style_mut().visuals.override_text_color = Some(palette.menu_fg);
+            // 菜单栏字号：比正文（14）大一号，与其他面板标题一致、更易点读。
+            for ts in ui.style_mut().text_styles.values_mut() {
+                ts.size = (ts.size + 1.0).max(15.0);
+            }
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(i18n.t("menu.file").into_owned(), |ui| {
                     if ui.button(i18n.t("action.add").into_owned()).clicked() {
@@ -2780,6 +3193,16 @@ impl MaxApp {
                     }
                     if ui.button(i18n.t("menu.next").into_owned()).clicked() {
                         *action = Action::Next;
+                        ui.close();
+                    }
+                });
+                ui.menu_button(i18n.t("menu.bookmark").into_owned(), |ui| {
+                    if ui.button(i18n.t("menu.bm_add").into_owned()).clicked() {
+                        *action = Action::BookmarkAdd;
+                        ui.close();
+                    }
+                    if ui.button(i18n.t("menu.bm_list").into_owned()).clicked() {
+                        *action = Action::BookmarkList;
                         ui.close();
                     }
                 });
@@ -2908,26 +3331,31 @@ impl MaxApp {
                 });
                 ui.menu_button(i18n.t("menu.settings").into_owned(), |ui| {
                     ui.menu_button(i18n.t("menu.skin").into_owned(), |ui| {
-                        // 全量皮肤清单（与 fx 同名同序），当前选中项打 √。
-                        for loaded in &plugins.skins {
-                            let mark = if loaded.name == skin_name {
-                                "√ "
-                            } else {
-                                "  "
-                            };
-                            if ui.button(format!("{mark}{}", loaded.name)).clicked() {
-                                *action = Action::SetSkin(loaded.name.clone());
-                                ui.close();
+                        // 藏青位于深蓝之后；皮肤缺件时前移到实际插入位，保证始终可选。
+                        let builtin_index = plugins.skins.len().min(4);
+                        for index in 0..=plugins.skins.len() {
+                            if index == builtin_index {
+                                let mark = if skin_name == theme::NAVY_NAME {
+                                    "√ "
+                                } else {
+                                    "  "
+                                };
+                                if ui.button(format!("{mark}{}", theme::NAVY_NAME)).clicked() {
+                                    *action = Action::SetSkin(theme::NAVY_NAME.to_string());
+                                    ui.close();
+                                }
                             }
-                        }
-                        // 无皮肤清单时保留终端原生兜底项（跟随系统深浅色）。
-                        if plugins.skins.is_empty()
-                            && ui
-                                .button(format!("√ {}", i18n.t("menu.skin_terminal").into_owned()))
-                                .clicked()
-                        {
-                            *action = Action::SetSkinTerminal;
-                            ui.close();
+                            if let Some(loaded) = plugins.skins.get(index) {
+                                let mark = if loaded.name == skin_name {
+                                    "√ "
+                                } else {
+                                    "  "
+                                };
+                                if ui.button(format!("{mark}{}", loaded.name)).clicked() {
+                                    *action = Action::SetSkin(loaded.name.clone());
+                                    ui.close();
+                                }
+                            }
                         }
                     });
                     ui.menu_button(i18n.t("menu.lang").into_owned(), |ui| {
@@ -2975,56 +3403,226 @@ impl MaxApp {
         }
         let palette = Palette::current(ctx);
         let mut volume_value = self.cfg.volume;
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("⏮").clicked() {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(30.0)
+            .show(ctx, |ui| {
+                // 整条手绘切分（不嵌套布局）：左 = 传输按钮 + 状态图标（固定宽），
+                // 右 = 时间 | 音量 N% | 循环 随机（按文字实测宽），中间 = 进度条吃剩余。
+                let full = ui.max_rect().shrink2(egui::vec2(6.0, 2.0));
+                let font = egui::FontId::monospace(14.0);
+                let painter = ui.painter_at(full);
+                // —— 右段文字（先量宽）——
+                let shuffle_s = if self.playlist.is_shuffle() {
+                    self.i18n.t("status.shuffle").into_owned()
+                } else {
+                    String::new()
+                };
+                let right_text = format!(
+                    "{} / {}   {} {}%  {}{}",
+                    fmt_time(self.position),
+                    fmt_time(self.duration),
+                    self.i18n.t("status.volume"),
+                    (volume_value * 100.0) as u32,
+                    self.repeat_label(),
+                    shuffle_s,
+                );
+                let galley = painter.layout_no_wrap(right_text.clone(), font.clone(), palette.dim);
+                let slider_w = 90.0;
+                let right_w = galley.size().x + slider_w + 16.0;
+                let right_x = full.right() - right_w;
+                // 滑条（egui 控件，固定宽度）。
+                let slider_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.right() - slider_w, full.center().y - 9.0),
+                    egui::vec2(slider_w - 6.0, 18.0),
+                );
+                let mut slider_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(slider_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                let slider = egui::Slider::new(&mut volume_value, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true);
+                if slider_ui.add(slider).changed() {
+                    *volume = Some(volume_value);
+                }
+                // Painter::galley 以左上角定位：按行高垂直居中。
+                let galley_h = galley.size().y;
+                painter.galley(
+                    egui::pos2(right_x, full.center().y - galley_h / 2.0),
+                    galley,
+                    palette.dim,
+                );
+                // —— 左段：传输按钮 + 状态图标 ——
+                let mut left_x = full.left();
+                let btn_rect = |x: f32| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, full.center().y - 10.0),
+                        egui::vec2(28.0, 20.0),
+                    )
+                };
+                let mut b1 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect(left_x))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if b1
+                    .add(egui::Button::new("⏮").small().frame(false))
+                    .on_hover_text(self.i18n.t("action.prev").into_owned())
+                    .clicked()
+                {
                     *action = Action::Prev;
                 }
-                if ui.button(if self.playing { "⏸" } else { "▶" }).clicked() {
+                left_x += 28.0;
+                let mut b2 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect(left_x))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if b2
+                    .add(
+                        egui::Button::new(if self.playing { "⏸" } else { "▶" })
+                            .small()
+                            .frame(false),
+                    )
+                    .clicked()
+                {
                     *action = Action::TogglePlay;
                 }
-                if ui.button("⏹").clicked() {
+                left_x += 28.0;
+                let mut b3 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect(left_x))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if b3
+                    .add(egui::Button::new("⏹").small().frame(false))
+                    .clicked()
+                {
                     *action = Action::Stop;
                 }
-                if ui.button("⏭").clicked() {
+                left_x += 28.0;
+                let mut b4 = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect(left_x))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if b4
+                    .add(egui::Button::new("⏭").small().frame(false))
+                    .clicked()
+                {
                     *action = Action::Next;
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} / {}",
-                        fmt_time(self.position),
-                        fmt_time(self.duration)
-                    ))
-                    .monospace()
-                    .color(palette.dim),
+                left_x += 34.0;
+                // 状态图标（与 fx 同口径：[播] 绿 / [停] 灰）。
+                let icon = if self.playing {
+                    self.i18n.t("status.playing").into_owned()
+                } else {
+                    self.i18n.t("status.stopped").into_owned()
+                };
+                let icon_color = if self.playing {
+                    palette.playing
+                } else {
+                    palette.dim
+                };
+                painter.text(
+                    egui::pos2(left_x, full.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    icon,
+                    font.clone(),
+                    icon_color,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{}%", (volume_value * 100.0) as u32))
-                            .monospace()
-                            .color(palette.dim),
+                left_x += 44.0;
+                // —— 中段：字符进度条（剩余宽度，全手绘）——
+                let bar_left = left_x + 4.0;
+                let bar_right = right_x - 12.0;
+                let advance = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
+                let cols = ((bar_right - bar_left) / advance).floor().max(0.0) as usize;
+                if cols > 0 {
+                    // 基线背板：进度条区铺一层极淡底色，保证字符在任何主题下
+                    // 都有可见的承托（终端原生主题下 grid 色与底色过于接近时，
+                    // 字符"画了却看不见"）。
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bar_left - 2.0, full.center().y - 9.0),
+                            egui::pos2(bar_right + 2.0, full.center().y + 9.0),
+                        ),
+                        2.0,
+                        palette.fg.gamma_multiply(0.10),
                     );
-                    let slider = egui::Slider::new(&mut volume_value, 0.0..=1.0)
-                        .show_value(false)
-                        .trailing_fill(true);
-                    if ui.add(slider).changed() {
-                        *volume = Some(volume_value);
+                    let ratio = if self.duration > 0.0 {
+                        (self.position / self.duration).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let wave_str = progress_chars(ratio, cols, &self.track_envelope);
+                    let pos_col = (ratio * cols as f64) as usize;
+                    for (col, ch) in wave_str.chars().enumerate() {
+                        // 已播段用柱体色；未播段用较亮的网格色（保证基线可见，
+                        // 不能暗到与面板底色融为一体）。
+                        let color = if col <= pos_col && self.duration > 0.0 {
+                            palette.bar
+                        } else {
+                            palette.fg.gamma_multiply(0.55)
+                        };
+                        painter.text(
+                            egui::pos2(bar_left + col as f32 * advance, full.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            ch.to_string(),
+                            font.clone(),
+                            color,
+                        );
                     }
-                });
-            });
-            if let Some((text, at)) = &self.status {
-                if at.elapsed() < Duration::from_secs(3) {
-                    ui.label(egui::RichText::new(text).monospace().color(palette.dim));
                 }
+            });
+        // 瞬时提示条（单独一帧高，不挤压状态栏布局）。
+        if let Some((text, at)) = &self.status {
+            if at.elapsed() < Duration::from_secs(3) {
+                let palette = Palette::current(ctx);
+                egui::TopBottomPanel::bottom("status_flash")
+                    .exact_height(18.0)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(text.clone())
+                                .monospace()
+                                .color(palette.dim),
+                        );
+                    });
             }
-        });
+        }
+    }
+
+    /// 循环模式显示短标签（与 fx 同键：repeat.off/single/list）。
+    fn repeat_label(&self) -> String {
+        let key = match self.cfg.repeat {
+            tuneux_mediax::RepeatMode::Off => "repeat.off",
+            tuneux_mediax::RepeatMode::Single => "repeat.single",
+            tuneux_mediax::RepeatMode::List => "repeat.list",
+        };
+        self.i18n.t(key).into_owned()
     }
 
     fn draw_function_bar(&mut self, ctx: &egui::Context) {
         let palette = Palette::current(ctx);
         let hint = self.i18n.t("fbar.hint").into_owned();
         egui::TopBottomPanel::bottom("function_bar").show(ctx, |ui| {
-            ui.label(egui::RichText::new(hint).monospace().color(palette.dim));
+            ui.horizontal_wrapped(|ui| {
+                let segments: Vec<&str> = hint.split(" · ").collect();
+                for (index, segment) in segments.iter().enumerate() {
+                    let (key, description) = segment.split_once(' ').unwrap_or((segment, ""));
+                    ui.label(egui::RichText::new(key).monospace().color(palette.key));
+                    if !description.is_empty() {
+                        ui.label(
+                            egui::RichText::new(description)
+                                .monospace()
+                                .color(palette.dim),
+                        );
+                    }
+                    if index + 1 < segments.len() {
+                        ui.label(egui::RichText::new("·").monospace().color(palette.dim));
+                    }
+                }
+            });
         });
     }
 
@@ -3049,6 +3647,59 @@ impl MaxApp {
                 }
             });
         });
+    }
+
+    /// 当前曲目属性弹窗：标题/表演者/专辑/时长/技术参数/路径。
+    fn draw_properties(&mut self, ctx: &egui::Context) {
+        if !self.properties_open {
+            return;
+        }
+        let i18n = &self.i18n;
+        let (title, artist, album, tech) = self.track_info_lines();
+        let duration = if self.duration > 0.0 {
+            fmt_time(self.duration)
+        } else {
+            "--:--".to_string()
+        };
+        let path_text = self
+            .current
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut close = false;
+        let shown = ui::dialog::dialog(i18n.t("popup.properties").into_owned())
+            .collapsible(false)
+            .min_width(420.0)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                let palette = Palette::current(ctx);
+                ui.label(
+                    egui::RichText::new(title)
+                        .monospace()
+                        .size(15.0)
+                        .color(palette.fg)
+                        .strong(),
+                );
+                let row = |ui: &mut egui::Ui, label: &str, value: &str| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).monospace().color(palette.dim));
+                        ui.label(egui::RichText::new(value).monospace().color(palette.fg));
+                    });
+                };
+                row(ui, &i18n.t("metadata.artist_label"), &artist);
+                row(ui, &i18n.t("metadata.album_label"), &album);
+                row(ui, &i18n.t("prop.duration"), &duration);
+                row(ui, &i18n.t("prop.codec"), &tech);
+                row(ui, &i18n.t("prop.path"), &path_text);
+                ui.add_space(6.0);
+                if ui.button(i18n.t("common.close").into_owned()).clicked() {
+                    close = true;
+                }
+            });
+        let _ = shown;
+        if close {
+            self.properties_open = false;
+        }
     }
 
     fn draw_about(&mut self, ctx: &egui::Context) {
@@ -3081,6 +3732,15 @@ impl MaxApp {
             self.about_open = false;
         }
     }
+}
+
+/// 路径是否可直接成为一条播放条目——转调 mediax 的条目判据（音频 / `.cue`）。
+///
+/// **`.m3u` 不在其中**：它是列表容器，调用方必须先经 `m3u::read_paths`
+/// 展开成所引用的音频再逐条加入；把它当条目加入会使歌名显示成文件名。
+/// 单文件入口守卫（expand_items）与加载期清洗共用本判据。
+fn is_playable_path(path: &Path) -> bool {
+    tuneux_mediax::m3u::is_playlist_item_path(path)
 }
 
 fn first_track_index(
@@ -3149,17 +3809,6 @@ fn fmt_time(seconds: f64) -> String {
 }
 
 /// 在水平布局里放一列固定宽度、占满高度的子区。
-fn column(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let height = ui.available_height();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::top_down(egui::Align::LEFT),
-        |ui| {
-            add_contents(ui);
-        },
-    );
-}
-
 /// 三桶频段最大值：低频 / 中频 / 高频（L/R 先平均合并为单声道，再逐桶取 MAX）。
 /// 与 fx 频段面板同口径——取最大值保留桶内峰值能量，平均会把尖峰抹平。
 fn band_maxima(spectrum: &[[f32; N_BANDS]; 2]) -> [f32; 3] {
@@ -3242,6 +3891,64 @@ fn spectrum_cell(bar_h: usize, peak_h: usize, from_bottom: usize, solid: bool) -
 }
 
 /// 推进 splitmix64 状态（与共享 TUI 渲染同源，字符随机口径一致）。
+/// 波形进度字符：能量值 → 八阶半块字符（▁▂▃▄▅▆▇█）。
+///
+/// 与 fx 的 displayx::wave_char 同口径（增益 1.8x + 底部钳制 0.15）；
+/// max 不依赖 displayx（009 红线：displayx 仅服务双 TUI），故本地副本。
+fn wave_char(v: f32) -> char {
+    let boosted = (v * 1.8).clamp(0.15, 1.0);
+    match (boosted * 7.0).round().clamp(0.0, 7.0) as u32 {
+        0 => '▁',
+        1 => '▂',
+        2 => '▃',
+        3 => '▄',
+        4 => '▅',
+        5 => '▆',
+        6 => '▇',
+        _ => '█',
+    }
+}
+
+/// 状态栏字符进度条：波形包络 + 播放位置指示（与 fx 同口径）。
+///
+/// 位置格画 `●`（ratio∈(0,1)）；其余格按包络峰值 min-max 归一后取
+/// [`wave_char`]；包络为空退化为平坦基线。max 本地副本（见 wave_char）。
+fn progress_chars(ratio: f64, width: usize, envelope: &[f32]) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let pos = (ratio.clamp(0.0, 1.0) * width as f64) as usize;
+    let pos = pos.min(width);
+    let n_env = envelope.len().max(1);
+    let mut s = String::with_capacity(width);
+    // 包络全零（未播放 / 刚切曲）：画平坦基线 `▁`，不做 min-max 归一
+    //（全零时 min==max，归一结果为 NaN，字符池会取到非法下标 → 整条不显示）。
+    let all_zero = envelope.iter().all(|&v| v <= f32::EPSILON);
+    if all_zero {
+        for i in 0..width {
+            if i == pos && ratio > 0.0 && ratio < 1.0 {
+                s.push('●');
+            } else {
+                s.push(wave_char(0.0));
+            }
+        }
+        return s;
+    }
+    let min_v = envelope.iter().cloned().fold(f32::INFINITY, f32::min);
+    let max_v = envelope.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let range = (max_v - min_v).max(0.001);
+    for i in 0..width {
+        if i == pos && ratio > 0.0 && ratio < 1.0 {
+            s.push('●');
+        } else {
+            let env_idx = (i * n_env / width.max(1)).min(n_env - 1);
+            let norm = ((envelope[env_idx] - min_v) / range).clamp(0.0, 1.0);
+            s.push(wave_char(norm));
+        }
+    }
+    s
+}
+
 fn rng_next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E3779B97F4A7C15);
     let mut value = *state;
@@ -3354,86 +4061,237 @@ fn paint_spectrum_chars(
     }
 }
 
+/// 带边框 + 顶行标题的面板（与 fx `Block::borders(ALL).title(..)` 同构）：
+/// 返回**内容区 rect**（标题下缘到面板底），调用方在其中手绘内容。
+/// 标题独占顶行（约 20px），内容从其下缘起——标题与内容永不同行。
+fn paint_bordered_panel(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    title: std::borrow::Cow<'_, str>,
+    palette: Palette,
+) -> egui::Rect {
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    let title_font = egui::FontId::monospace(13.0);
+    let title_h = ui.fonts(|f| f.row_height(&title_font)).max(14.0) + 4.0;
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + title_h / 2.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        title_font,
+        palette.border,
+    );
+    egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 6.0, rect.top() + title_h),
+        egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0),
+    )
+}
+
+/// 左栏当前曲目框（与 fx 同构）：边框 + 顶行标题，内容区四行 = 状态+曲名 /
+/// 演唱者 / 专辑 / 技术参数。全手绘：每行固定 y 步进，文本按列宽像素截断
+/// （尾部省略号），任意窗口尺寸下不重叠、不换行。
+#[allow(clippy::too_many_arguments)]
+fn paint_track_panel(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    palette: Palette,
+    i18n: &tuneux_commonx::I18n,
+    playing: bool,
+    bitstream: bool,
+    title: &str,
+    artist: &str,
+    album: &str,
+    tech: &str,
+) {
+    let inner = paint_bordered_panel(ui, rect, i18n.t("panel.now_playing"), palette);
+    let painter = ui.painter_at(inner);
+    let row_h = (inner.height() / 4.0).max(1.0);
+    let font = egui::FontId::monospace(14.0);
+    // 状态前缀：播放/停止（绿/灰，与 fx 同口径）。
+    let state_text = if playing {
+        i18n.t("status.playing").into_owned()
+    } else {
+        i18n.t("status.stopped").into_owned()
+    };
+    let state_color = if playing {
+        palette.playing
+    } else {
+        palette.dim
+    };
+    let lines: [(String, egui::Color32); 4] = [
+        (format!("{state_text} {title}"), state_color),
+        (format!("{}: {artist}", i18n.t("prop.artist")), palette.fg),
+        (format!("{}: {album}", i18n.t("prop.album")), palette.fg),
+        (
+            tech.to_string(),
+            if bitstream {
+                palette.passthrough
+            } else {
+                palette.dim
+            },
+        ),
+    ];
+    for (index, (text, color)) in lines.iter().enumerate() {
+        let y = inner.top() + index as f32 * row_h + row_h / 2.0;
+        let fit = ui::row::truncate_to_px(&painter, text, inner.width(), &font);
+        painter.text(
+            egui::pos2(inner.left(), y),
+            egui::Align2::LEFT_CENTER,
+            fit,
+            font.clone(),
+            *color,
+        );
+    }
+}
+
 /// 在给定矩形内画竖条频谱。
-/// 一行电平表（标签 + 填充条）。
-fn paint_meter(ui: &egui::Ui, rect: egui::Rect, label: &str, value: f32, palette: Palette) {
+/// 一行电平表（字符条，与 tuneux 同池同规则）：标签 + 乱码字符柱体。
+///
+/// 柱体每格一个字符（Matrix 默认池 `░▒▓█#@*+` 逐格随机；其余风格随
+/// bar_style 池），空白格用 `·` 弱化；颜色按电平阈值（<60% 绿 / 60-85% 黄 /
+/// ≥85% 红，与 TUI 同阈值）。`seed` 决定随机序列（每帧不同）。
+fn paint_meter(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    label: &str,
+    value: f32,
+    palette: Palette,
+    seed: u64,
+) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
     let painter = ui.painter_at(rect);
+    let font = egui::FontId::monospace(14.0);
+    let advance = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
+    let col_w = palette.bar_style.col_width().max(1);
+    let cell_w = advance * col_w as f32;
+
+    // 标签：`{L|R} {pct}% `（全 ASCII，宽度 = 字符数 × advance）。
+    let level = value.clamp(0.0, 1.0);
+    let label_text = format!("{label} {:3}% ", (level * 100.0) as u32);
+    let label_w = label_text.chars().count() as f32 * advance;
     painter.text(
         rect.left_center(),
         egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::monospace(11.0),
-        palette.dim,
+        label_text,
+        font.clone(),
+        palette.border,
     );
-    let bar = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 18.0, rect.center().y - 4.0),
-        egui::pos2(rect.right(), rect.center().y + 4.0),
-    );
-    if bar.width() <= 0.0 {
+
+    let bar_cols = ((rect.width() - label_w) / cell_w).floor().max(0.0) as usize;
+    if bar_cols == 0 {
         return;
     }
-    painter.rect_filled(bar, 0.0, palette.fg.gamma_multiply(0.12));
-    let filled = egui::Rect::from_min_max(
-        bar.min,
-        egui::pos2(
-            bar.left() + bar.width() * value.clamp(0.0, 1.0),
-            bar.bottom(),
-        ),
-    );
-    let color = if value < 0.55 {
+    let active = (level * bar_cols as f32).ceil() as usize;
+    // 阈值色与 TUI 同口径（<60% 低档 / 60-85% 中档 / ≥85% 高档）。
+    let color = if level < 0.6 {
         palette.level_low
-    } else if value < 0.85 {
+    } else if level < 0.85 {
         palette.level_mid
     } else {
         palette.level_high
     };
-    painter.rect_filled(filled, 0.0, color);
+    // 字符池：Matrix（默认）用方块渐进 + 散点池；其余风格随 bar_style。
+    const MATRIX_POOL: &[char] = &['░', '▒', '▓', '█', '#', '@', '*', '+'];
+    let style_pool: &[&str] = if palette.bar_style == BarStyle::Matrix {
+        &["░", "▒", "▓", "█", "#", "@", "*", "+"]
+    } else {
+        palette.bar_style.pool()
+    };
+    let mut rng = seed;
+    for col in 0..bar_cols {
+        let x = rect.left() + label_w + col as f32 * cell_w;
+        let (ch, fg) = if col < active {
+            let ch = if palette.bar_style == BarStyle::Matrix {
+                MATRIX_POOL[(rng_next(&mut rng) as usize) % MATRIX_POOL.len()].to_string()
+            } else {
+                style_pool[(rng_next(&mut rng) as usize) % style_pool.len()].to_string()
+            };
+            (ch, color)
+        } else {
+            ("·".to_string(), palette.dim)
+        };
+        painter.text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            ch,
+            font.clone(),
+            fg,
+        );
+    }
 }
 
-/// 三行横向频段条（标签 + 填充条，与电平表同一画法）：显示序由调用方
-/// 给定（高在上 / 中 / 低在下），颜色随桶走；能量条按数值横向填充。
+/// 三行横向频段条（字符条，与 tuneux 同池同规则）：显示序由调用方
+/// 给定（高在上 / 中 / 低在下），颜色随桶走；柱体每格一个字符，
+/// Matrix（默认）用方块渐进池 `█▓▒░` 按柱位均匀渐变（越左越实），
+/// 其余风格随 bar_style 池逐格随机；空白格 `·` 弱化。
 fn paint_bands(
     ui: &egui::Ui,
     rect: egui::Rect,
     rows: &[(String, f32, egui::Color32)],
     palette: Palette,
+    seed: u64,
 ) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 || rows.is_empty() {
         return;
     }
     let painter = ui.painter_at(rect);
+    let font = egui::FontId::monospace(14.0);
+    let advance = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
+    let col_w = palette.bar_style.col_width().max(1);
+    let cell_w = advance * col_w as f32;
     let row_height = rect.height() / rows.len() as f32;
+    // 标签 2 列（与 TUI 同口径）；柱体填满剩余宽度。
+    let label_w = 2.0 * advance;
+    let bar_cols = ((rect.width() - label_w) / cell_w).floor().max(0.0) as usize;
+    // Matrix 渐变池：按柱位均匀分布（越左越实）；其余风格随池逐格随机。
+    const BAND_MATRIX_POOL: &[&str] = &["█", "▓", "▒", "░"];
+    let matrix = palette.bar_style == BarStyle::Matrix;
+    let style_pool: &[&str] = if matrix {
+        BAND_MATRIX_POOL
+    } else {
+        palette.bar_style.pool()
+    };
+    let mut rng = seed;
     for (index, (label, value, color)) in rows.iter().enumerate() {
-        let row = egui::Rect::from_min_size(
-            rect.min + egui::vec2(0.0, index as f32 * row_height),
-            egui::vec2(rect.width(), row_height),
-        );
+        let y = rect.top() + index as f32 * row_height + row_height / 2.0;
         painter.text(
-            row.left_center(),
+            egui::pos2(rect.left(), y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::monospace(11.0),
+            font.clone(),
             palette.dim,
         );
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(row.left() + 18.0, row.center().y - 4.0),
-            egui::pos2(row.right(), row.center().y + 4.0),
-        );
-        if bar.width() <= 0.0 {
+        if bar_cols == 0 {
             continue;
         }
-        painter.rect_filled(bar, 0.0, palette.fg.gamma_multiply(0.12));
-        let filled = egui::Rect::from_min_max(
-            bar.min,
-            egui::pos2(
-                bar.left() + bar.width() * value.clamp(0.0, 1.0),
-                bar.bottom(),
-            ),
-        );
-        painter.rect_filled(filled, 0.0, *color);
+        let active = (value.clamp(0.0, 1.0) * bar_cols as f32).ceil() as usize;
+        for col in 0..bar_cols {
+            let x = rect.left() + label_w + col as f32 * cell_w;
+            let (ch, fg) = if col < active {
+                let ch = if matrix {
+                    style_pool[((col * style_pool.len()) / bar_cols).min(style_pool.len() - 1)]
+                } else {
+                    style_pool[(rng_next(&mut rng) as usize) % style_pool.len()]
+                };
+                (ch, *color)
+            } else {
+                ("·", palette.dim)
+            };
+            painter.text(
+                egui::pos2(x, y),
+                egui::Align2::LEFT_CENTER,
+                ch,
+                font.clone(),
+                fg,
+            );
+        }
     }
 }
 
@@ -3546,6 +4404,8 @@ impl eframe::App for MaxApp {
         self.ensure_media_loaded(ctx);
         self.poll_engine();
         self.poll_browser_search();
+        self.drain_scan_results();
+        self.drain_metadata_cache();
         // 搜索防抖到期且无在途任务才启动后台扫描。
         if self.browser_search.active()
             && self.browser_search.job.is_none()
@@ -3597,8 +4457,10 @@ impl eframe::App for MaxApp {
             }
         }
         self.draw_about(ctx);
+        self.draw_properties(ctx);
         self.draw_eq_dialog(ctx);
         self.draw_comp_dialog(ctx);
+        self.draw_bookmarks_dialog(ctx);
         self.draw_plugins_dialog(ctx);
 
         if let Some(index) = select_browser {
@@ -3653,9 +4515,11 @@ impl eframe::App for MaxApp {
         // 否则暂停后按媒体键 Play 没有 winit 事件，主循环不会醒来。
         if self.playing {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.search_debounce.is_some() || self.metadata_warming {
-            // 搜索防抖到期 / 元数据暖缓存推进都依赖持续重绘：空闲（未播放、
-            // 无媒体键）时若不主动请求重绘，防抖永不触发、暖缓存停滞。
+        } else if self.search_debounce.is_some()
+            || !self.metadata_pending.is_empty()
+            || self.scan_pool.pending() > 0
+        {
+            // 搜索防抖、目录扫描与标签回填都依赖持续轮询，空闲时也要唤醒。
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.media_keys.is_some()
             || self.browser_search.job.is_some()
@@ -3673,6 +4537,31 @@ impl eframe::App for MaxApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 播放列表条目准入：音频 / .cue 放行；封面图等非音频拒绝；
+    /// **.m3u 也拒绝**——它是列表容器，必须先展开成所引用的音频。
+    ///
+    /// 回归两例真实缺陷：①单文件入口的兜底分支曾把任意文件包成条目，
+    /// 专辑目录的 cover.jpg 混入列表；②整个 .m3u 文件被当成一条曲目
+    /// （歌名显示成「Linkin Park - Hybrid Theory (2012 REMASTERED)」）。
+    #[test]
+    fn only_playable_paths_enter_playlist() {
+        assert!(is_playable_path(Path::new("/m/a.flac")));
+        assert!(
+            is_playable_path(Path::new("/m/A.FLAC")),
+            "扩展名大小写不敏感"
+        );
+        assert!(is_playable_path(Path::new("/m/album.cue")));
+        assert!(
+            !is_playable_path(Path::new("/m/list.m3u8")),
+            "m3u 不得直接成为条目"
+        );
+        assert!(!is_playable_path(Path::new("/m/cover.jpg")));
+        assert!(!is_playable_path(Path::new("/m/cover.png")));
+        assert!(!is_playable_path(Path::new("/m/notes.txt")));
+        assert!(!is_playable_path(Path::new("/m/00.Info.nfo")));
+        assert!(!is_playable_path(Path::new("/m/noext")));
+    }
 
     #[test]
     fn fmt_time_formats_minutes() {

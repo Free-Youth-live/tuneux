@@ -7,7 +7,7 @@
 //! 三端共用（tuneux / fx / max）：submit() 投递路径 → 主循环 try_recv()
 //! 逐帧排空 → pending() > 0 表示扫描中。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -63,8 +63,8 @@ impl ScanPool {
     /// 创建指定工人数的扫描池；0 按 1 处理，确保任务可完成。
     pub fn with_workers(n_workers: usize) -> Self {
         let (req_tx, req_rx) = unbounded::<PathBuf>();
-        let (work_tx, work_rx) = unbounded::<PathBuf>();
-        let (res_tx, res_rx) = unbounded::<ScanEvent>();
+        let (work_tx, work_rx) = crossbeam_channel::bounded(64);
+        let (res_tx, res_rx) = crossbeam_channel::bounded(64);
         let pending = Arc::new(AtomicUsize::new(0));
 
         // —— walker：遍历目录树，按目录过滤同名整轨镜像后喂工人 ——
@@ -96,6 +96,11 @@ impl ScanPool {
                             // 计数都必然归还（L-S4）。
                             let _guard = PendingGuard(&pend);
                             if dir.is_file() {
+                                // 单文件根请求同样受播放来源准入约束，不能绕过
+                                // 目录遍历分支把封面、说明或校验文件交给标签工人。
+                                if !crate::m3u::is_playlist_source_path(&dir) {
+                                    continue;
+                                }
                                 pend.fetch_add(1, Ordering::Relaxed);
                                 let _ = work_tx.send(dir);
                                 continue;
@@ -120,17 +125,25 @@ impl ScanPool {
                                     stack.push(fp);
                                     continue;
                                 }
-                                let Some(ext) = fp.extension().and_then(|x| x.to_str()) else {
-                                    continue;
-                                };
-                                let el = ext.to_ascii_lowercase();
-                                if el == "cue" {
+                                // 准入：只收音频 / .cue / .m3u（与 m3u::read_paths、
+                                // 各产品单文件入口同一判据）。此前除 .cue 外一律入队——
+                                // 专辑目录里的 .nfo / 封面图 / .txt 全被包成播放条目
+                                //（真实曲库实测：一张 34 轨专辑混入 nfo + jpg）。
+                                if !crate::m3u::is_playlist_source_path(&fp) {
+                                    continue; // 非播放来源：不入队、不计数
+                                }
+                                let ext = fp
+                                    .extension()
+                                    .and_then(|x| x.to_str())
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                if ext == "cue" {
                                     if let Some(st) = fp.file_stem().and_then(|x| x.to_str()) {
                                         cue_stems.push(st.to_string());
                                     }
                                     pend.fetch_add(1, Ordering::Relaxed);
                                     let _ = work_tx.send(fp);
-                                } else if is_audio_ext(&el) {
+                                } else {
                                     audios.push(fp);
                                 }
                             }
@@ -168,27 +181,42 @@ impl ScanPool {
                         let fp_error = fp.clone();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let is_cue = fp
-                                    .extension()
-                                    .and_then(|x| x.to_str())
-                                    .is_some_and(|x| x.eq_ignore_ascii_case("cue"));
-                                if is_cue {
-                                    match crate::cue::cue_items_from_cue_file(&fp) {
-                                        Some((items, _, _)) => ScanEvent::Items(items),
-                                        None => ScanEvent::CueError {
+                                let is_m3u =
+                                    fp.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                                        x.eq_ignore_ascii_case("m3u")
+                                            || x.eq_ignore_ascii_case("m3u8")
+                                    });
+                                if is_m3u {
+                                    match load_m3u_items(&fp) {
+                                        Ok(items) => ScanEvent::Items(items),
+                                        Err(message) => ScanEvent::CueError {
                                             path: fp.clone(),
-                                            message: "CUE 解析失败、音频文件缺失或没有可播音轨"
-                                                .into(),
+                                            message,
                                         },
                                     }
                                 } else {
-                                    let md = TrackMetadata::from_file(&fp);
-                                    ScanEvent::Items(vec![PlaylistItem {
-                                        path: fp,
-                                        album: md.album,
-                                        track_number: md.track_number,
-                                        cue: None,
-                                    }])
+                                    let is_cue = fp
+                                        .extension()
+                                        .and_then(|x| x.to_str())
+                                        .is_some_and(|x| x.eq_ignore_ascii_case("cue"));
+                                    if is_cue {
+                                        match crate::cue::cue_items_from_cue_file(&fp) {
+                                            Some((items, _, _)) => ScanEvent::Items(items),
+                                            None => ScanEvent::CueError {
+                                                path: fp.clone(),
+                                                message: "CUE 解析失败、音频文件缺失或没有可播音轨"
+                                                    .into(),
+                                            },
+                                        }
+                                    } else {
+                                        let md = TrackMetadata::from_file(&fp);
+                                        ScanEvent::Items(vec![PlaylistItem {
+                                            path: fp,
+                                            album: md.album,
+                                            track_number: md.track_number,
+                                            cue: None,
+                                        }])
+                                    }
                                 }
                             }));
                         let event = outcome.unwrap_or(ScanEvent::CueError {
@@ -216,6 +244,12 @@ impl ScanPool {
         }
     }
 
+    /// 放弃当前全部扫描及未消费结果。旧工人可能在后台完成正在读取的文件，
+    /// 但其结果通道已断开，不会再合入 UI；新请求由新池独立处理。
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
     /// 非阻塞取一个事件（无事件返回 None）。
     pub fn try_recv(&self) -> Option<ScanEvent> {
         self.res_rx.try_recv().ok()
@@ -232,16 +266,31 @@ impl ScanPool {
     }
 }
 
-/// 音频扩展名判断——直接引用 corex 事实源（tuneux_corex::KNOWN_AUDIO_EXTS）。
-fn is_audio_ext(ext: &str) -> bool {
-    // 同步纪律：本函数不持有任何清单副本，与 corex 零分叉；格式增删只改
-    // corex 一处。2026-11-15 审查发现此处旧副本多出 aiff/aif 与 corex
-    // 分叉——扫描池收入的条目在文件浏览器（按 corex 清单过滤）不可见，
-    // 本修复删除副本、改为引用事实源（mediax 依赖 corex，方向不变）。
-    // 注："ts" 会命中 TypeScript 同名扩展——支持 MPEG-TS 视频容器取音轨
-    //（视频容器取音轨为既定功能）的已知取舍；仅影响用户显式选中的目录
-    //（浏览器工厂层会过滤不可播项），不单独排除。
-    tuneux_corex::KNOWN_AUDIO_EXTS.contains(&ext)
+/// 把 M3U 中的本地媒体展开为普通条目或 CUE 分轨。
+fn load_m3u_items(path: &Path) -> Result<Vec<PlaylistItem>, String> {
+    let paths = crate::m3u::read_paths(path)?;
+    let mut items = Vec::new();
+    for path in paths {
+        let is_cue = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"));
+        if is_cue {
+            let Some((expanded, _, _)) = crate::cue::cue_items_from_cue_file(&path) else {
+                return Err(format!("CUE 解析失败：{}", path.display()));
+            };
+            items.extend(expanded);
+        } else {
+            let md = TrackMetadata::from_file(&path);
+            items.push(PlaylistItem {
+                path,
+                album: md.album,
+                track_number: md.track_number,
+                cue: None,
+            });
+        }
+    }
+    Ok(items)
 }
 
 /// pending 计数的 RAII 守卫：Drop 时自动归还（防工人 panic / walker
@@ -258,6 +307,59 @@ impl Drop for PendingGuard<'_> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// 目录扫描只产出播放来源：专辑目录里的 .nfo / 封面图 / .txt / 无扩展名
+    /// 文件不得成为条目。回归真实缺陷：walker 此前除 .cue 外一律入队，
+    /// 真实曲库一张 34 轨专辑混入 nfo + 两张 jpg（38 条）。
+    #[test]
+    fn directory_scan_skips_non_audio_companions() {
+        let dir = std::env::temp_dir().join(format!("tuneux_scan_nonaudio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in [
+            "01.flac",
+            "02.flac",
+            "sub/03.flac",
+            "00.Info.nfo",
+            "Cover.jpg",
+            "Front.png",
+            "notes.txt",
+            "noext",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let pool = ScanPool::new();
+        pool.submit(dir.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut names: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            match pool.try_recv() {
+                Some(ScanEvent::Items(items)) => names.extend(
+                    items
+                        .iter()
+                        .map(|i| i.path.file_name().unwrap().to_string_lossy().into_owned()),
+                ),
+                Some(_) => {}
+                None => {
+                    if pool.pending() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "01.flac".to_string(),
+                "02.flac".to_string(),
+                "03.flac".to_string()
+            ],
+            "只应产出 3 个音频，实际：{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn next_event(pool: &ScanPool) -> ScanEvent {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -293,17 +395,72 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// 扩展名清单与 corex 事实源同源（引用而非副本）：修复前本模块副本
-    /// 多出 aiff/aif 与 corex 分叉，扫描池收入的条目在文件浏览器不可见。
     #[test]
-    fn audio_exts_reference_corex_source() {
-        assert!(is_audio_ext("flac"));
-        assert!(is_audio_ext("mp3"));
-        assert!(is_audio_ext("wv"));
-        assert!(!is_audio_ext("aiff"), "aiff 不在 corex 清单，不得收入");
-        assert!(!is_audio_ext("aif"), "aif 不在 corex 清单，不得收入");
-        assert!(!is_audio_ext("txt"));
-        assert!(!is_audio_ext("cue"), "cue 走独立分支，不算音频扩展名");
+    fn single_non_audio_root_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "tuneux_scan_root_nonaudio_{}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not audio").unwrap();
+        let pool = ScanPool::with_workers(1);
+        pool.submit(path.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pool.is_idle() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pool.is_idle());
+        assert!(pool.try_recv().is_none(), "非音频根文件不得产出条目");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn m3u_items_resolve_relative_paths() {
+        let dir = std::env::temp_dir().join(format!("tuneux_scan_m3u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.mp3");
+        std::fs::write(&song, b"test").unwrap();
+        let list = dir.join("list.m3u");
+        std::fs::write(&list, b"song.mp3\nmissing.mp3\nnested.m3u8\n").unwrap();
+        let items = load_m3u_items(&list).expect("应导入有效条目");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, song);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_discards_old_scan_results() {
+        let root = std::env::temp_dir().join(format!("tuneux_scan_reset_{}", std::process::id()));
+        let old = root.join("old");
+        let new = root.join("new");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        for index in 0..128 {
+            std::fs::write(old.join(format!("old-{index}.mp3")), b"old").unwrap();
+        }
+        let expected = new.join("new.mp3");
+        std::fs::write(&expected, b"new").unwrap();
+        let mut pool = ScanPool::with_workers(1);
+        pool.submit(old.clone());
+        pool.reset();
+        pool.submit(new.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = false;
+        while Instant::now() < deadline {
+            if let Some(ScanEvent::Items(items)) = pool.try_recv() {
+                for item in items {
+                    assert!(!item.path.starts_with(&old), "旧扫描结果不得回流");
+                    found |= item.path == expected;
+                }
+            }
+            if found && pool.is_idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(found, "重置后的新扫描应正常完成");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

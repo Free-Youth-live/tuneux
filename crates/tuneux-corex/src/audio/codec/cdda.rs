@@ -7,21 +7,21 @@
 //!
 //! 支持面：
 //! - 扇区尺寸探测：2352（纯音频）/ 2448（DAO-96 含 96 字节子通道，
-//!   读时剥离尾部）——按 `文件大小 % 扇区尺寸 == 0` 判定，两者皆可时取 2352；
-//! - 构造泛型 `R: Read + Seek`：[`CddaBackend::open`] 走文件，
-//!   [`CddaBackend::from_reader`] 走内存源（如 `Cursor<Vec<u8>>`）——
-//!   「PCM 已在内存」场景由此零成本接入，无需 PCM 命令通道；
+//!   读时剥离尾部）——按 `源字节总长 % 扇区尺寸 == 0` 判定，两者皆可时取 2352；
+//! - 构造泛型 `R: Read + Seek`：[`CddaBackend::open`] 走媒体源
+//!   （路径 / unix 描述符 / 内存流），[`CddaBackend::from_reader`] 走
+//!   显式内存源（如 `Cursor<Vec<u8>>`）——「PCM 已在内存」场景由此
+//!   零成本接入，无需 PCM 命令通道；
 //! - seek 按扇区对齐（PCM 天然帧精确）。
 //!
 //! 入口约定：`.bin` 不进 `KNOWN_AUDIO_EXTS`（浏览器不列出无关 .bin）；
 //! 消费方经 cue 引导（FILE 引用）或直接以路径 / 区间命令打开。
 //! 物理光驱不在本模块范围（进程外工具路线，另案）。
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
+use super::source::{MediaSource, ReadSeek};
 
 /// CD-DA 规格常量。
 pub const SECTOR_AUDIO: usize = 2352; // 每扇区音频字节数
@@ -35,17 +35,16 @@ const SECTOR_RAW: usize = SECTOR_AUDIO + SUBCHANNEL_SIZE; // 2448
 /// 单次解码输出的最大帧数（与其他后端同口径）。
 const CHUNK_FRAMES: usize = 4096;
 
-/// 按扩展名 + 尺寸探测判定 `.bin` 镜像（扩展名不符直接否；
+/// 按扩展名 + 尺寸探测判定 `.bin` 镜像源（扩展名不符直接否；
 /// 尺寸须被 2352 或 2448 整除，否则放行给后续后端）。
-pub(crate) fn is_bin_path(path: &Path) -> bool {
-    let by_ext = path
+pub(crate) fn is_bin_source(source: &MediaSource) -> bool {
+    let by_ext = source
         .extension()
-        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("bin"));
     if !by_ext {
         return false;
     }
-    detect_sector_size(path).is_some()
+    detect_sector_size(source).is_some()
 }
 
 /// CD-DA 同步模式：每个扇区开头的 12 字节固定模式（00 FF×10 00）。
@@ -93,7 +92,7 @@ fn subchannel_q_crc_ok(buf: &[u8]) -> bool {
 /// 读取子通道候选窗口（24 字节）与音频参照窗口（16 字节）；
 /// 任一读取失败返回 None（调用方按无证据处理）。
 fn read_probe_windows(
-    f: &mut std::fs::File,
+    f: &mut impl ReadSeek,
     sub_off: u64,
     aud_off: u64,
 ) -> Option<([u8; 24], [u8; 16])> {
@@ -113,8 +112,8 @@ fn read_probe_windows(
 /// 会把 96 字节子通道当 48 帧音频输出 = 整轨爆音）。
 /// 修复：整除可判定时，再看第二扇区起始位置是否有 CD 同步模式——
 /// 2352 步进读到同步模式说明真的是 2352；读不到说明实际步进是 2448。
-fn detect_sector_size(path: &Path) -> Option<usize> {
-    let len = std::fs::metadata(path).ok()?.len();
+fn detect_sector_size(source: &MediaSource) -> Option<usize> {
+    let len = source.byte_len().ok()?;
     if len == 0 {
         return None;
     }
@@ -149,7 +148,7 @@ fn detect_sector_size(path: &Path) -> Option<usize> {
             //   通道的 CRC 亦为 0 天然通过，但要求音频参照位确有内容
             //   （distinct≥2），排除静音镜像全零窗口的伪通过。
             const SAMPLE_BLOCKS: usize = 4;
-            let Ok(mut f) = std::fs::File::open(path) else {
+            let Ok(mut f) = source.open() else {
                 return Some(SECTOR_AUDIO); // 保守：打不开按 2352
             };
             let mut crc_ok_blocks = 0usize;
@@ -184,8 +183,8 @@ fn detect_sector_size(path: &Path) -> Option<usize> {
 
 /// 轻量采样率探测（原生采样率直通用）：CD 规格恒 44.1kHz。
 /// 非 `.bin` 或尺寸不合法返回 None（不直通降级）。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
-    if is_bin_path(path) {
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
+    if is_bin_source(source) {
         Some(SAMPLE_RATE)
     } else {
         None
@@ -213,17 +212,20 @@ impl<R: Read + Seek> CddaBackend<R> {
     }
 }
 
-impl CddaBackend<File> {
-    /// 从 `.bin` 文件打开（2352/2448 探测；尺寸非法返回 Unsupported）。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        let Some(sector_step) = detect_sector_size(path) else {
+impl CddaBackend<Box<dyn ReadSeek>> {
+    /// 从媒体源打开 `.bin` 镜像（2352/2448 探测；尺寸非法返回 Unsupported）。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        let Some(sector_step) = detect_sector_size(source) else {
             return Err(DecodeError::Unsupported(
                 "不是合法的 .bin 镜像（尺寸不被 2352/2448 整除）".into(),
             ));
         };
-        let file = File::open(path).map_err(DecodeError::from)?;
-        let len = file.metadata()?.len();
-        Self::from_parts(file, sector_step, len / sector_step as u64)
+        let mut reader = source.open().map_err(DecodeError::from)?;
+        // 字节总长经 seek 到流尾求得（三态源统一口径，替代 metadata），
+        // 随后归位流首供 from_parts 起读。
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        Self::from_parts(reader, sector_step, len / sector_step as u64)
     }
 }
 
@@ -370,6 +372,7 @@ impl<R: Read + Seek + Send> DecoderBackend for CddaBackend<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write as IoWrite;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -433,7 +436,7 @@ mod tests {
     fn basic_2352_roundtrip() {
         let pcm = gen_pcm(4);
         let path = write_temp(&pcm, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.params().sample_rate, Some(44100));
         assert_eq!(b.params().channels, Some(2));
         assert_eq!(b.params().bits_per_sample, Some(16));
@@ -445,8 +448,11 @@ mod tests {
         // 扇区 1 帧 20 的左声道样本 = 100 + 2 = 102。
         let idx = (SAMPLES_PER_SECTOR + 20) * 2;
         assert_eq!(out[idx], 102.0 / 32768.0);
-        assert_eq!(probe_sample_rate(&path), Some(44100));
-        assert!(is_bin_path(&path));
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            Some(44100)
+        );
+        assert!(is_bin_source(&MediaSource::from_path(&path)));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -461,7 +467,7 @@ mod tests {
             raw.extend_from_slice(&[0xAAu8; SUBCHANNEL_SIZE]);
         }
         let path = write_temp(&raw, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let out = decode_all(&mut b);
         assert_eq!(out.len(), 3 * SAMPLES_PER_SECTOR * 2);
         // 末扇区末帧左声道 = 200 + 58 = 258。
@@ -486,8 +492,12 @@ mod tests {
         }
         let bin_2352 = write_temp(&pcm, "bin");
         let bin_2448 = write_temp(&raw, "bin");
-        let a = decode_all(&mut CddaBackend::open(&bin_2352).expect("2352 应打开"));
-        let b = decode_all(&mut CddaBackend::open(&bin_2448).expect("2448 应打开"));
+        let a = decode_all(
+            &mut CddaBackend::open(&MediaSource::from_path(&bin_2352)).expect("2352 应打开"),
+        );
+        let b = decode_all(
+            &mut CddaBackend::open(&MediaSource::from_path(&bin_2448)).expect("2448 应打开"),
+        );
         assert_eq!(a.len(), sectors * SAMPLES_PER_SECTOR * 2, "2352 样本总数");
         assert_eq!(a.len(), b.len(), "两种形态样本总数应一致");
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
@@ -508,8 +518,9 @@ mod tests {
         let pcm = gen_pcm(6);
         let bin_path = write_temp(&pcm, "bin");
         let wav_path = write_temp(&wrap_riff(&pcm), "wav");
-        let mut cdda = CddaBackend::open(&bin_path).expect("cdda 应打开");
-        let mut wav = super::super::wav::WavBackend::open(&wav_path).expect("wav 应打开");
+        let mut cdda = CddaBackend::open(&MediaSource::from_path(&bin_path)).expect("cdda 应打开");
+        let mut wav = super::super::wav::WavBackend::open(&MediaSource::from_path(&wav_path))
+            .expect("wav 应打开");
         let a = decode_all(&mut cdda);
         let b = decode_all(&mut wav);
         assert_eq!(a.len(), b.len(), "样本总数不一致");
@@ -537,7 +548,7 @@ mod tests {
     fn seek_sector_aligned() {
         let pcm = gen_pcm(75); // 1 秒
         let path = write_temp(&pcm, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         // seek 0.5s → 扇区 37（向下取整）；首样本 = 扇区 37 帧 0 = 3700。
         b.seek(0.5).expect("seek 应成功");
         let out = decode_all(&mut b);
@@ -549,16 +560,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// 尺寸非法的 .bin：is_bin_path 否、open 报 Unsupported（放行给后续后端）。
+    /// 尺寸非法的 .bin：is_bin_source 否、open 报 Unsupported（放行给后续后端）。
     #[test]
     fn garbage_bin_rejected() {
         let path = write_temp(&[0u8; 1000], "bin"); // 1000 不被 2352/2448 整除
-        assert!(!is_bin_path(&path));
+        assert!(!is_bin_source(&MediaSource::from_path(&path)));
         assert!(matches!(
-            CddaBackend::open(&path),
+            CddaBackend::open(&MediaSource::from_path(&path)),
             Err(DecodeError::Unsupported(_))
         ));
-        assert_eq!(probe_sample_rate(&path), None);
+        assert_eq!(probe_sample_rate(&MediaSource::from_path(&path)), None);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -604,7 +615,7 @@ mod tests {
         let mut pcm = gen_pcm_varied(51);
         pcm[SECTOR_AUDIO..2 * SECTOR_AUDIO].fill(0); // 第二扇区数字静音
         let path = write_temp(&pcm, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(
             b.sector_step, SECTOR_AUDIO as u64,
             "静音第二扇区不应误判 2448"
@@ -638,7 +649,7 @@ mod tests {
             raw.extend_from_slice(&q_subchannel());
         }
         let path = write_temp(&raw, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(
             b.sector_step, SECTOR_RAW as u64,
             "高多样性子通道不应误判 2352"
@@ -670,7 +681,7 @@ mod tests {
             raw.extend_from_slice(&[0u8; SUBCHANNEL_SIZE]);
         }
         let path = write_temp(&raw, "bin");
-        let mut b = CddaBackend::open(&path).expect("应能打开");
+        let mut b = CddaBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.sector_step, SECTOR_RAW as u64, "全零子通道应判 2448");
         let got = decode_all(&mut b);
         let want = decode_all(

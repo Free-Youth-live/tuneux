@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "tuneux HarmonyOS stage 0"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "tuneux entry ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "tuneux"
+    }
+  ]
+}

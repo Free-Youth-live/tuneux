@@ -265,7 +265,7 @@ pub fn draw(
         draw_equalizer(frame, area, app, &pal);
     }
 
-    // 压缩器面板：与均衡器同级覆盖。
+    // 滤波器面板：与均衡器同级覆盖。
     if app.filter_visible {
         // Simple filter panel: centered text box (minimal, avoid popup.rs complexity)
         let pct = 50;
@@ -1291,46 +1291,6 @@ fn draw_cover_browser(frame: &mut ratatui::Frame, area: Rect, app: &mut App, pal
     }
 }
 /// 纯字符进度条：`━━━●━━━`。已播放段 `━`、游标 `●`、未播放段 `─`。
-fn wave_char(v: f32) -> char {
-    // 增益 1.8x + 底部钳制：安静段也有可见起伏（波形太矮不可辨）
-    let boosted = (v * 1.8).clamp(0.15, 1.0); // 最低 ▂，最高 █
-    match (boosted * 7.0).round().clamp(0.0, 7.0) as u32 {
-        0 => '▁',
-        1 => '▂',
-        2 => '▃',
-        3 => '▄',
-        4 => '▅',
-        5 => '▆',
-        6 => '▇',
-        _ => '█',
-    }
-}
-
-fn draw_progress_chars(ratio: f64, width: usize, envelope: &[f32]) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let pos = (ratio.clamp(0.0, 1.0) * width as f64) as usize;
-    let pos = pos.min(width);
-    let n_env = envelope.len().max(1);
-    // min-max normalization: heavily compressed music has almost constant peak values,
-    // stretch to full [0,1] range for guaranteed visible fluctuation
-    let min_v = envelope.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max_v = envelope.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let range = (max_v - min_v).max(0.001);
-    let mut s = String::with_capacity(width);
-    for i in 0..width {
-        if i == pos && ratio > 0.0 && ratio < 1.0 {
-            s.push('●');
-        } else {
-            let env_idx = (i * n_env / width.max(1)).min(n_env - 1);
-            let norm = ((envelope[env_idx] - min_v) / range).clamp(0.0, 1.0);
-            s.push(wave_char(norm));
-        }
-    }
-    s
-}
-
 /// 当前曲目框：曲名 / 演唱者 / 专辑 / 技术参数。
 ///
 /// 曲名加粗醒目；技术参数按直通状态亮/暗着色；未播放时居中提示。
@@ -1577,7 +1537,7 @@ fn draw_status_bar(
     frame.render_widget(Paragraph::new(Span::styled(icon, icon_style)), chunks[0]);
     let wave_w = chunks[1].width as usize;
     let pos_col = (ratio.clamp(0.0, 1.0) * wave_w as f64) as usize;
-    let wave_str = draw_progress_chars(ratio, wave_w, &app.track_envelope);
+    let wave_str = tuneux_displayx::progress_chars(ratio, wave_w, &app.track_envelope);
     let bar_style = pal_style(pal.bar_fg, pal.bg);
     let dim_style = pal_style(pal.grid_fg, pal.bg);
 
@@ -1648,7 +1608,7 @@ mod tests {
     #[test]
     fn plugin_visual_draws_when_lyrics_visible() {
         let config = Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.lyrics_mode = LyricsMode::Visible;
         app.spectrum_mode = SpectrumMode::Plugin;
         app.visual_text = "PLUGIN_CANARY".to_string();
@@ -1695,7 +1655,7 @@ mod tests {
     #[test]
     fn menu_dropdown_and_submenu_rects_written_separately() {
         let config = Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.menu_active = true;
         app.menu_dropdown = true;
         app.menu_top = 4; // 视图
@@ -1718,6 +1678,7 @@ mod tests {
 
     /// 滤波面板渲染走记账式取参——连续两帧不重复分配槽位。
     #[test]
+    #[cfg_attr(windows, ignore = "requires a real audio device")]
     fn filter_panel_render_books_slot_once() {
         let config = Config::default();
         let mut app = App::new(&config);

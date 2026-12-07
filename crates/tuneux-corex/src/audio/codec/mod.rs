@@ -2,7 +2,8 @@
 //!
 //! 与实时引擎（engine/）完全解耦：不引线程、不引 cpal、不引 DSP。
 //! 各后端（symphonia / WAV / FLAC / WavPack / Opus / CD-DA / FFmpeg）
-//! 经注册表分发，互相只引用 decoder 里定义的共享类型。
+//! 经注册表分发，共享类型在 decoder 定义，音源抽象在 source 定义
+//! （MediaSource 三态：路径 / unix 描述符 / 内存流）。
 //!
 //! ## 窄腰约定
 //!
@@ -12,11 +13,13 @@
 
 pub(crate) mod cdda;
 pub(crate) mod decoder;
+pub(crate) mod dsd;
 pub(crate) mod ffmpeg;
 pub(crate) mod flac;
 pub(crate) mod ogg_opus;
 pub(crate) mod opus;
 pub(crate) mod probe;
+pub(crate) mod source;
 pub(crate) mod wav;
 pub(crate) mod wavpack;
 

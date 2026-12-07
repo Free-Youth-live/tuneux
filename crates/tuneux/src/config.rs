@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::playlist::PlaylistItem;
 
-use tuneux_commonx::{sanitize_f32, validate_keymap};
+use tuneux_commonx::{atomic_write, sanitize_f32, validate_keymap};
 
 /// 配置操作结果别名。
 ///
@@ -120,6 +120,12 @@ msg.scan_dir = \"正在扫描目录\"\n\
 msg.no_music = \"目录中无音乐文件\"\n\
 msg.all_dup = \"未加入新曲目（均已存在）\"\n\
 msg.added = \"已加入 {} 首\"\n\
+msg.not_audio = \"非音频文件，未加入播放列表\"\n\
+msg.load_fail = \"载入失败\"\n\
+msg.m3u_empty = \"M3U 中没有有效路径\"\n\
+msg.saved_m3u = \"已保存 {} 首到 {}\"\n\
+msg.m3u_skipped = \"已跳过 {} 个非 UTF-8 路径\"\n\
+msg.save_failed = \"保存失败\"\n\
 msg.skipped_data = \"已跳过 {} 条数据轨（不可播放）\"\n\
 msg.cue_fail = \"cue 解析失败或 FILE 引用的音频文件不存在\"\n\
 msg.thread_fail = \"线程启动失败\"\n\
@@ -550,9 +556,9 @@ const KEYMAP_ACTIONS: &[&str] = &[
 ///
 /// 非法映射打警告并剔除；保留键冲突由文档警示。
 /// 保留键（规范化后的键描述）：不可作为自定义映射的目标。
-/// 退出路径是安全底线——q / Ctrl+C 被映射走后，用户配置失误将无法退出
-/// 程序（手册「q / Ctrl+C 不可重映射」的承诺由本清单兑现）。
-const RESERVED_KEYS: &[&str] = &["q", "ctrl+c"];
+/// q / Ctrl+C 保住退出底线；Ctrl+S / Ctrl+O 对应固定播放列表保存与载入入口，
+/// 与按键分派层的处理顺序保持一致，避免配置看似生效却永远不可达。
+const RESERVED_KEYS: &[&str] = &["q", "ctrl+c", "ctrl+s", "ctrl+o"];
 
 /// 始终返回有效 Config：加载失败时打印警告并回退默认值，
 /// 保证程序在任何情况下都能启动。
@@ -664,13 +670,12 @@ pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
     }
 }
 
-/// 保存播放状态到独立文件 `tuneux-playlist.toml`。
+/// 保存播放状态到独立文件 `tuneux-playlist.toml`，返回因非 UTF-8 路径而跳过的条数。
 ///
-/// 保存失败静默吞掉、不阻塞退出（理由同 [`save`]：运行期打印会弄脏屏幕）。
-/// 损坏停写锁置位时整体跳过，见 [`load_playlist_state_with_status`]。
-pub fn save_playlist_state(state: &PlaylistState) {
-    let _ =
-        save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED);
+/// 单个无法文本化的路径不再导致整份列表、断点与响度记录全部保存失败；
+/// 其它 IO 或序列化错误仍由调用方按原有非阻塞策略处理。
+pub fn save_playlist_state(state: &PlaylistState) -> ConfigResult<usize> {
+    save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED)
 }
 
 /// 带停写锁检查的播放状态保存（锁与路径均可注入，便于单元测试）。
@@ -678,37 +683,34 @@ fn save_playlist_state_to_if_unlocked(
     path: &Path,
     state: &PlaylistState,
     locked: &AtomicBool,
-) -> ConfigResult<()> {
+) -> ConfigResult<usize> {
     if locked.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(0);
     }
     save_playlist_state_to(path, state)
 }
 
 /// 保存播放状态到指定路径（内部接口，便于单元测试）。
-fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<()> {
+fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<usize> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(state)?;
-    atomic_write(path, &text)?;
-    Ok(())
+    let mut clean = state.clone();
+    let skipped = tuneux_mediax::retain_utf8_playlist_paths(
+        &mut clean.items,
+        &mut clean.current,
+        &mut clean.current_cue,
+        &mut clean.positions,
+        &mut clean.replay_gain,
+        None,
+    );
+    atomic_write(path, &toml::to_string_pretty(&clean)?)?;
+    Ok(skipped)
 }
 
 // =============================================================================
 // 单元测试
 // =============================================================================
-/// 原子写文件：先写同目录临时文件再 rename 替换。
-///
-/// 直接 `fs::write` 是「原地截断再写」，写入过程中断电/强杀会产生半截文件，
-/// 下次启动解析失败 → 回退默认值 → 播放列表/断点/键位静默丢失。
-/// rename(2) 在同一文件系统上是原子操作，要么旧文件完整、要么新文件完整。
-fn atomic_write(path: &Path, content: &str) -> ConfigResult<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1369,5 +1371,56 @@ mod tests {
         assert!(state.replay_gain.contains_key(&alive));
         assert!(!state.replay_gain.contains_key(&gone));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn invalid_utf8_path() -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/\xFF.mp3"))
+    }
+
+    #[cfg(windows)]
+    fn invalid_utf8_path() -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_wide(&[0xD800]))
+    }
+
+    #[test]
+    fn save_playlist_skips_only_non_utf8_paths() {
+        let normal = PathBuf::from("/music/normal.mp3");
+        let invalid = invalid_utf8_path();
+        let state = PlaylistState {
+            current: Some(invalid.clone()),
+            current_cue: Some(2),
+            items: vec![
+                PlaylistItem {
+                    path: normal.clone(),
+                    album: None,
+                    track_number: None,
+                    cue: None,
+                },
+                PlaylistItem {
+                    path: invalid.clone(),
+                    album: None,
+                    track_number: None,
+                    cue: None,
+                },
+            ],
+            positions: BTreeMap::from([(normal.clone(), 10.0), (invalid.clone(), 20.0)]),
+            replay_gain: BTreeMap::from([(normal.clone(), -3.0), (invalid.clone(), -6.0)]),
+        };
+        let path =
+            std::env::temp_dir().join(format!("tuneux-non-utf8-state-{}", std::process::id()));
+        let skipped = save_playlist_state_to(&path, &state).expect("应能保存有效子集");
+        assert_eq!(skipped, 4);
+        let loaded: PlaylistState =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).expect("读取保存结果");
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].path, normal);
+        assert_eq!(loaded.current, None);
+        assert_eq!(loaded.current_cue, None);
+        assert_eq!(loaded.positions.len(), 1);
+        assert_eq!(loaded.replay_gain.len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -11,7 +11,7 @@
 //! # 内部分层（2026-10-02 起）
 //!
 //! audio/codec/：纯解码（字节解析 + 文件/进程 IO），零线程、零 cpal。
-//! audio/engine/：实时线程 + DSP + 分析（cpal 回调、频谱、EQ、介质）。
+//! audio/engine/：实时线程 + DSP + 分析（平台输出回调、频谱、EQ、介质）。
 //! 方向：engine 到 codec（经窄腰五符号），codec 不依赖 engine。
 
 // 测试代码允许 unwrap：断言失败即测试失败，语义与生产路径不同
@@ -25,11 +25,19 @@ mod audio;
 // 死导出已收 pub(crate)：DecoderBackend / DecodeError /
 // codec_name_or_ext / UnknownMedium 零外部消费方；open_backend 保留为
 // 条件编译之外的后端工厂入口，test_helpers 另提供测试专用类型。
+// 媒体源入口（MediaSource 三态 + *_source 函数）：供移动端 FFI 以
+// 路径之外的音源（描述符 / 内存流）走同一解码/探测链路；桌面 Path API
+//（open_backend / probe_metadata 等）签名与行为保持不变。
 pub use audio::codec::decoder::open_backend;
 pub use audio::{
-    probe_metadata, spectrum, AudioCmd, AudioParams, CompressorParams, Engine, EqParams,
-    FilterParams, PlaybackMedium, PlaybackStatus, PreloadTarget, ProbeTags, COMP_SLOTS, EQ_BANDS,
-    EQ_FREQS, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_SLOTS, FILTER_SLOTS, KNOWN_AUDIO_EXTS,
+    open_backend_source, probe_metadata, probe_metadata_source, probe_sample_rate_source, spectrum,
+    AudioCmd, AudioParams, CompressorParams, Engine, EqParams, FilterParams, MediaSource,
+    OutputBackend, OutputCallback, OutputCallbackFactory, OutputConfig, OutputDevice,
+    OutputSampleFormat, OutputStream, PlaybackMedium, PlaybackStatus, PreloadTarget, ProbeTags,
+    ReadSeek, COMP_ATTACK_MAX_MS, COMP_ATTACK_MIN_MS, COMP_MAKEUP_MAX_DB, COMP_MAKEUP_MIN_DB,
+    COMP_RATIO_MAX, COMP_RATIO_MIN, COMP_RELEASE_MAX_MS, COMP_RELEASE_MIN_MS, COMP_SLOTS,
+    COMP_THRESHOLD_MAX_DB, COMP_THRESHOLD_MIN_DB, EQ_BANDS, EQ_FREQS, EQ_GAIN_MAX_DB,
+    EQ_GAIN_MIN_DB, EQ_SLOTS, FILTER_SLOTS, KNOWN_AUDIO_EXTS,
 };
 
 /// 测试专用入口：解码后端工厂 + 后端 trait + 错误类型。

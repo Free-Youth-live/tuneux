@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn submenu_click_executes_child_action_not_top_level() {
         let config = Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.spectrum_mode = SpectrumMode::Hidden;
         open_view_spectrum_menu(&mut app);
         let sub = app.menu_sub_rect.get();
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn main_dropdown_click_while_submenu_open_executes_top_item() {
         let config = Config::default();
-        let mut app = App::new(&config);
+        let mut app = App::new_without_audio(&config);
         app.lyrics_mode = LyricsMode::Hidden;
         open_view_spectrum_menu(&mut app);
         let main = app.menu_dropdown_rect.get();

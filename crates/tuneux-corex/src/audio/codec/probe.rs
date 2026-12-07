@@ -11,12 +11,12 @@ use std::path::Path;
 
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
-use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{
     MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey, Visual,
 };
 
 use super::decoder::{bits_per_sample_with_alac, codec_name_resolved, AudioParams};
+use super::source::MediaSource;
 
 /// 探测得到的原始标签（供媒体层组装 `TrackMetadata`，不泄露 symphonia 类型）。
 #[derive(Debug, Default, Clone)]
@@ -35,7 +35,9 @@ pub struct ProbeTags {
     pub cover: Option<(Vec<u8>, String)>,
 }
 
-/// 探测音频文件：返回技术参数（含总时长，可能为 `None`）与原始标签。
+/// 探测音频文件（桌面 Path API，签名与行为保持不变）：内部构造
+/// `MediaSource::Path` 薄封装委托 [`probe_metadata_source`]——媒体层等
+/// 存量调用方零改动、零退化。
 ///
 /// 失败（文件打不开 / 无音频轨 / 格式不支持）返回 `None`。只读容器头与标签，
 /// 不解码音频样本。
@@ -44,16 +46,23 @@ pub struct ProbeTags {
 /// 分发到后端取技术参数（codec / 采样率 / 位深 / 声道），标签留空由媒体层
 /// 从文件名等兜底；FFmpeg 长尾格式（ape/wma/tak 等）仍不支持、返回 `None`。
 pub fn probe_metadata(path: &Path) -> Option<(AudioParams, ProbeTags)> {
+    probe_metadata_source(&MediaSource::from_path(path))
+}
+
+/// 探测媒体源（媒体源版）：返回技术参数（含总时长，可能为 `None`）与原始标签。
+///
+/// 三态源（路径 / unix 描述符 / 内存流）走完全相同的探测链路；读取器经
+/// `source.open_stream()` 取得，扩展名判定与编码名兜底走源的名义路径。
+pub fn probe_metadata_source(source: &MediaSource) -> Option<(AudioParams, ProbeTags)> {
     // 自建后端（opus / wavpack / cdda）经注册表取技术参数，标签留空由媒体层兜底；
     // flac / wav / mp3 等走下方 symphonia 全标签探测；ffmpeg 长尾返回 None。
-    if let Some(params) = super::decoder::probe_params(path) {
+    if let Some(params) = super::decoder::probe_params_source(source) {
         return Some((params, ProbeTags::default()));
     }
-    let file = std::fs::File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = source.open_stream().ok()?;
 
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = source.extension() {
         hint.with_extension(ext);
     }
 
@@ -85,7 +94,7 @@ pub fn probe_metadata(path: &Path) -> Option<(AudioParams, ProbeTags)> {
         audio_params.sample_rate,
         audio_params.channels.as_ref().map(|c| c.count() as u16),
         bits_per_sample_with_alac(audio_params),
-        codec_name_resolved(audio_params.codec, path),
+        codec_name_resolved(audio_params.codec, source.name_path()),
         track_id,
         duration_secs,
     );

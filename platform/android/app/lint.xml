@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- UniFFI 绑定在 Cleaner 不存在时回退 JNA Cleaner；仅豁免此生成文件。 -->
+    <issue id="NewApi">
+        <ignore path="generated/uniffi/tuneux_ffilayerx/tuneux_ffilayerx.kt" />
+    </issue>
+</lint>

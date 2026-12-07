@@ -24,11 +24,10 @@
 //! `read_code` 截断二进制内先消费位为高位；块 CRC 在 joint 还原之后、
 //! float/int32/shift fixup 之前计算。
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
+use super::source::MediaSource;
 
 /// 每次 `decode_next` 输出的帧数（与原后端同口径）。
 const CHUNK_FRAMES: usize = 4096;
@@ -1479,16 +1478,16 @@ fn decode_stream(bytes: &[u8]) -> Result<DecodedStream, DecodeError> {
 // 后端
 // =============================================================================
 
-/// 判断路径是否应交给 WavPack 后端：扩展名为 `.wv`（大小写不敏感）。
-pub(crate) fn is_wavpack_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
+/// 判断源是否应交给 WavPack 后端：扩展名为 `.wv`（大小写不敏感）。
+pub(crate) fn is_wavpack_source(source: &MediaSource) -> bool {
+    source
+        .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("wv"))
 }
 
 /// 读取首块头与首块元数据（只读 32 字节头 + 首块体，不整文件读入、不解码）。
-fn read_first_block(path: &Path) -> Option<(BlockHeader, Vec<u8>)> {
-    let mut file = File::open(path).ok()?;
+fn read_first_block(source: &MediaSource) -> Option<(BlockHeader, Vec<u8>)> {
+    let mut file = source.open().ok()?;
     let mut head = [0u8; HEADER_LEN];
     file.read_exact(&mut head).ok()?;
     let header = parse_block_header(&head).ok()?;
@@ -1508,8 +1507,8 @@ fn read_first_block(path: &Path) -> Option<(BlockHeader, Vec<u8>)> {
 /// 标准采样率直接从首块头的 rate index 读出；非标准采样率（index 0xF）
 /// 再读首块的 `SAMPLE_RATE` 子块（3 字节 LE）。任何读取失败都返回 None
 ///（调用方回退到设备默认采样率 + 软件重采样），零副作用。
-pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
-    let (header, meta) = read_first_block(path)?;
+pub(crate) fn probe_sample_rate(source: &MediaSource) -> Option<u32> {
+    let (header, meta) = read_first_block(source)?;
     if header.srate_index() != 0xF {
         return Some(SAMPLE_RATES[header.srate_index() as usize]);
     }
@@ -1528,8 +1527,8 @@ pub(crate) fn probe_sample_rate(path: &Path) -> Option<u32> {
 /// 时长通过逐块读 32 字节头并跳过块体、累加 `block_samples` 求得，不触发
 /// 任何熵解码——修复 probe_metadata 对 .wv 整文件解码的旧缺陷。
 /// 标签留空（APEv2 标签读取属后续工作，与 Opus 口径一致）。
-pub(crate) fn probe_params(path: &Path) -> Option<AudioParams> {
-    let (first, meta) = read_first_block(path)?;
+pub(crate) fn probe_params(source: &MediaSource) -> Option<AudioParams> {
+    let (first, meta) = read_first_block(source)?;
     let sample_rate = if first.srate_index() != 0xF {
         SAMPLE_RATES[first.srate_index() as usize]
     } else {
@@ -1557,8 +1556,9 @@ pub(crate) fn probe_params(path: &Path) -> Option<AudioParams> {
     // 会让循环跑 文件大小/32 次（4 GB ≈ 1.3 亿次 seek+read，分钟级挂起）。
     // 探测路径（导入 / 扫描媒体库）不该被单个文件拖住。
     const MAX_BLOCK_SCAN: u64 = 65536;
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+    let mut file = source.open().ok()?;
+    // 字节总长经 seek 到流尾求得（三态源统一口径，替代 metadata）。
+    let file_len = file.seek(SeekFrom::End(0)).ok()?;
     let mut total_frames = u64::from(first.block_samples);
     let mut pos = first.block_len as u64;
     let mut scanned = 0u64;
@@ -1622,20 +1622,18 @@ pub(crate) struct WavPackBackend {
 }
 
 impl WavPackBackend {
-    /// 打开 `.wv` 文件：整段解码，建立技术参数。
-    pub(crate) fn open(path: &Path) -> Result<Self, DecodeError> {
-        // 先查文件大小再读入（预算防线须覆盖读入本身——否则超大 .wv
-        // 先按文件大小分配后才被预算拦截，分配失败即 abort 不可捕获）。
-        let file_len = path
-            .metadata()
-            .map(|m| m.len() as usize)
-            .unwrap_or(usize::MAX);
+    /// 打开 `.wv` 媒体源：整段解码，建立技术参数。
+    pub(crate) fn open(source: &MediaSource) -> Result<Self, DecodeError> {
+        // 先查字节总长再读入（预算防线须覆盖读入本身——否则超大 .wv
+        // 先按大小分配后才被预算拦截，分配失败即 abort 不可捕获）。
+        let file_len = source.byte_len().map(|l| l as usize).unwrap_or(usize::MAX);
         if file_len > DECODE_BUDGET_BYTES {
             return Err(DecodeError::Unsupported(format!(
                 "WavPack 文件超预算（{file_len} > {DECODE_BUDGET_BYTES} 字节）"
             )));
         }
-        let bytes = std::fs::read(path)?;
+        let mut bytes = Vec::new();
+        source.open()?.read_to_end(&mut bytes)?;
         let decoded = decode_stream(&bytes)?;
 
         let channels = decoded.channels as usize;
@@ -1974,7 +1972,7 @@ mod tests {
         )
         .expect("编码");
         let path = write_temp(&bytes);
-        let mut b = WavPackBackend::open(&path).expect("应能打开");
+        let mut b = WavPackBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         assert_eq!(b.params().sample_rate, Some(44100));
         assert_eq!(b.params().channels, Some(2));
         assert_eq!(b.params().bits_per_sample, Some(16));
@@ -2019,8 +2017,11 @@ mod tests {
         )
         .expect("编码");
         let path = write_temp(&bytes);
-        assert_eq!(probe_sample_rate(&path), Some(44100));
-        assert!(is_wavpack_path(&path));
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            Some(44100)
+        );
+        assert!(is_wavpack_source(&MediaSource::from_path(&path)));
         let _ = std::fs::remove_file(&path);
 
         // 非标准采样率（46000 不在索引表）→ SAMPLE_RATE 子块路径。
@@ -2034,7 +2035,10 @@ mod tests {
         )
         .expect("编码");
         let path = write_temp(&bytes);
-        assert_eq!(probe_sample_rate(&path), Some(46000));
+        assert_eq!(
+            probe_sample_rate(&MediaSource::from_path(&path)),
+            Some(46000)
+        );
         let _ = std::fs::remove_file(&path);
     }
 

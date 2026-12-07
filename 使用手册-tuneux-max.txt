@@ -10,8 +10,16 @@ tuneux-max 使用手册 __VERSION__
   播放列表、歌词、频谱、状态栏和功能键栏。
   音频内核与 tuneux / tuneux-fx 共用 tuneux-corex：解码、Gapless、
   CUE 分轨、断点续播、ReplayGain、介质风格 DSP。
-  0.6.2 仅提供源码，不发布 max 二进制发行包；可自行构建：
-  cargo build --release -p tuneux-max。
+  0.7.0 起提供 Windows / Linux / macOS 的 x86_64 / ARM64 二进制发行包；
+  0.6.2 是仅提供源码的历史例外。Linux 两架构的程序及随包 FFmpeg 均以
+  glibc 2.17 为兼容基线；ARM64 图形驱动兼容性仍需结合实机确认。
+  也可从源码自行构建：cargo build --release -p tuneux-max。
+  Linux 构建后可生成带图标和桌面入口的标准应用包：
+  python3 tools/package-release.py --product tuneux-max \
+    --platform linux-x86_64 --no-build \
+    --binary target/release/tuneux-max --ffmpeg /path/to/ffmpeg
+  解压后运行 install.sh 进行用户级安装（无需 sudo），也可直接运行包内
+  bin/tuneux-max。
 
 【界面总览】
   菜单栏    文件 / 播放 / 音效 / 视图 / 设置 / 帮助。
@@ -51,7 +59,18 @@ tuneux-max 使用手册 __VERSION__
   :                命令模式；Enter 执行，Esc 取消。
   ?（Shift+/）      关于。
   q / Ctrl+Q       退出并保存。
-  Ctrl / Alt 与其它字母的组合不触发默认单键动作；自定义 keymap 除外。
+  Ctrl+B           添加或更新当前曲目的书签（macOS 可用 Cmd+B）。
+  Ctrl+Shift+B     打开书签列表（macOS 可用 Cmd+Shift+B）。
+  除文档列出的组合键外，Ctrl / Alt 与字母的组合不触发默认单键动作；
+  自定义 keymap 除外。
+
+【书签】
+  · 菜单「书签 → 添加当前位置」或 Ctrl+B 记录当前曲目位置；同曲重复
+    操作会更新原书签。CUE 分轨按分轨起点和分轨内偏移分别保存。
+  · 菜单「书签 → 列表…」或 Ctrl+Shift+B 打开列表。鼠标单击选择、
+    双击跳转；也可用 ↑/↓ 选择、Enter 跳转、D/Delete 删除、Esc 关闭。
+  · 跳转时直接从书签位置起播；书签不在列表时会先补入对应曲目。
+    书签随 tuneux-max-playlist.toml 持久化，与断点记录相互独立。
 
 【播放与 CUE】
   · 顺序、单曲循环、列表循环及四种随机模式可持久保存。
@@ -75,15 +94,21 @@ tuneux-max 使用手册 __VERSION__
   · 均衡器十段和压缩器五参数在「音效」菜单打开；支持旁路和复位。
 
 【插件与皮肤】
-  · 默认皮肤为「终端原生」；可选择通过验签的第一方皮肤插件。
-    manifest ID、文件名和签名必须一致，init 后才读取调色板；
-    缺失或失败时回落系统原生深浅色。
+  · 默认皮肤为「终端原生」；皮肤清单与 fx 一致：7 款第一方签名
+    皮肤 + 内置「藏青」，藏青位于深蓝之后；未知项或缺件回退藏青。
+    manifest ID、文件名和签名必须一致，init 后才读取调色板。
+    `none` 配色跟随系统深浅色；黑白 / 灰白使用单色封面，暗彩使用
+    反射屏封面；频谱、电平、直通参数与功能键号颜色随皮肤切换。
   · 均衡器 / 压缩器 / 可视化插件复用 tuneux-pinx 验签与能力沙箱。
   · 可视化面板可使用随包「可视化-能量条」「可视化-频谱瀑布」。
   · 「音效 › 插件管理」查看已加载清单并重新验签装载。
   · 第三方插件安装通道未开放，无联网功能。
 
 【M3U 与命令模式】
+  浏览器显示全部普通文件，音频、视频音轨或其它文件由实际解码判定。
+  双击或 Enter 导入 M3U 并替换当前列表；a 键导入并追加，按轨去重。
+  相对路径按 M3U 所在目录解析，同名 CUE 自动展开，嵌套 M3U 和失效路径跳过。
+
   quit / q                 退出
   volume <0-100>           设置音量百分比
   repeat off|single|list   设置循环模式
@@ -123,7 +148,8 @@ tuneux-max 使用手册 __VERSION__
     xattr -cr tuneux-max.app
 
 【边界说明】
-  · 当前为固定面板布局，不提供 dock 分割树、布局预设、书签、
-    标签编辑或格式转换；README 不应把这些列为已提供功能。
+  · 当前为固定面板布局，不提供 dock 分割树、布局预设、标签编辑或
+    格式转换（布局自由编辑在基础版 / fx 上为永久不提供，在 max 上为
+    暂缓——未来版本可能恢复）。书签能力见前文专节。
   · 无网络能力，不收集任何数据；音频内核不自行联网。
 ============================================================

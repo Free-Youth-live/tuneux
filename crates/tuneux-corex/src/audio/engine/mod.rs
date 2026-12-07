@@ -1,32 +1,32 @@
 //! # 音频引擎模块
 //!
-//! 整合解码、重采样、cpal 输出，提供统一的播放控制接口。
+//! 整合解码、重采样与平台输出，提供统一的播放控制接口。
 //! 采用**四线程模型**（另有一个瞬态的 ffmpeg stderr 读取线程，随子进程存亡）：
 //!
 //! ```text
 //! 主线程（TUI）
 //!   │  audio_cmd 通道
 //!   ▼
-//! 音频线程 ── 创建并持有 cpal Stream（macOS 上 Stream 非 Send，本线程独占）
+//! 音频线程 ── 创建并持有平台 OutputStream（本线程独占）
 //!   │            │ decoder_cmd 通道
 //!   │            ▼
 //!   │        解码线程（常驻）── producer ──▶ ringbuf（SPSC 无锁）
 //!   │                                          │
 //!   └── finished / failed 通道 ◀──（EOF/失败）─┘
 //!                                             ▼
-//!                                     cpal 回调线程（consumer.pop）
+//!                                     平台回调线程（consumer.pop）
 //!                                     实时 DSP / 频谱 / 电平 / 波形在此
 //! ```
 //!
 //! ## 设计要点
 //!
-//! - **cpal Stream 必须在单一线程内创建并保活**：macOS 上 Stream 非 Send。
-//!   音频线程独占 Stream 的创建与重建；**音频回调在 cpal 自有的回调线程执行**，
+//! - **输出流必须在单一线程内创建并保活**：macOS 的 cpal Stream 非 Send。
+//!   音频线程独占 Stream 的创建与重建；**音频回调在平台自有的回调线程执行**，
 //!   实时纪律（零堆分配、零锁）约束的是这个回调线程，不是音频线程。
 //! - **解码线程常驻**：不按需 spawn/stop。producer 一直在解码线程
 //!   （ringbuf 的 Prod 不可 Clone，必须固定在一个线程）。换曲时音频线程
 //!   通过 decoder_cmd 通道通知解码线程加载新文件。
-//! - **ringbuf 是无锁 SPSC**：解码线程（唯一 producer）→ cpal 回调线程（唯一 consumer），
+//! - **ringbuf 是无锁 SPSC**：解码线程（唯一 producer）→ 平台回调线程（唯一 consumer），
 //!   不会阻塞实时回调。
 //! - **状态共享用原子变量**：进度、音量、播放状态跨线程读取，避免 Mutex
 //!   （回调持锁有死锁/延迟风险）。
@@ -44,6 +44,7 @@ pub mod compressor;
 pub(crate) mod engine_thread;
 pub mod equalizer;
 pub mod filter;
+pub(crate) mod output;
 pub mod playback_medium;
 pub(crate) mod resample;
 pub(crate) mod rg;
@@ -92,7 +93,7 @@ impl PreloadTarget {
 /// UI 侧平滑由前端自行外推）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlaybackStatus {
-    /// 当前播放位置（秒；区间播放时从 0 起）。
+    /// 当前播放位置（秒；区间播放时仍为源文件绝对时间轴）。
     pub position: f64,
     /// 总时长（秒；0.0 = 未知）。
     pub duration: f64,
@@ -121,6 +122,26 @@ pub struct PlaybackStatus {
 pub enum AudioCmd {
     /// 加载并播放指定文件。
     Play(PathBuf),
+    /// 加载并播放指定媒体源（移动端 SAF 描述符 / 内存流等）。
+    /// 与 `Play` 同语义，仅音源获取方式不同；`Path` 态与本变体等价。
+    PlaySource(super::MediaSource),
+    /// 加载媒体源并在加载完成后自动 seek 到 `secs`（断点续播，与
+    /// `PlayResume` 同语义，仅音源获取方式不同）。
+    PlayResumeSource {
+        /// 媒体源。
+        source: super::MediaSource,
+        /// 续播位置（秒）。
+        secs: f64,
+    },
+    /// 只播放媒体源中的 [start_secs, end_secs) 区间（CUE 分轨）。
+    PlayRangeSource {
+        /// 媒体源。
+        source: super::MediaSource,
+        /// 区间起点（秒）。
+        start_secs: f64,
+        /// 区间终点（秒）；None = 文件末尾。
+        end_secs: Option<f64>,
+    },
     /// 加载并播放指定文件，加载完成后自动 seek 到 `secs`。
     /// 用于"接着上次听"——避免 Play+Seek 的竞态（Seek 在 Load 完成前到达会丢失）。
     PlayResume {
@@ -168,6 +189,24 @@ pub enum AudioCmd {
 pub(crate) enum DecoderCmd {
     /// 加载新文件并开始解码。
     Load(PathBuf),
+    /// 加载新媒体源并开始解码（SAF 描述符 / 内存流等）。
+    LoadSource(super::MediaSource),
+    /// 加载媒体源并立刻 seek 到 `secs`（SAF 断点续播）。
+    LoadSourceAndSeek {
+        /// 媒体源。
+        source: super::MediaSource,
+        /// 目标位置（秒）。
+        secs: f64,
+    },
+    /// 加载媒体源并只播放其中 [start_secs, end_secs) 区间（CUE 分轨）。
+    LoadSourceRange {
+        /// 媒体源。
+        source: super::MediaSource,
+        /// 区间起点（秒）。
+        start_secs: f64,
+        /// 区间终点（秒）；None = 文件末尾。
+        end_secs: Option<f64>,
+    },
     /// 加载新文件，加载完立刻 seek 到 `secs`（用于 PlayResume 路径）。
     LoadAndSeek { path: PathBuf, secs: f64 },
     /// 加载新文件并只播放其中 [start_secs, end_secs) 区间（PlayRange 路径）：
@@ -229,6 +268,9 @@ pub(super) struct SharedState {
     /// 置 true，音频线程主循环每轮检查到后自动暂停流，避免播完继续吐静音。
     /// 用 AtomicBool 边沿触发：消费后立刻清零，防止重复触发。
     playback_finished: AtomicBool,
+    /// 清环确认：`bump_flush` 复位，回调完成 `consumer.clear()` 后置位；
+    /// audio_loop 发 Load 前等待（保证新数据不被首回调当旧数据清掉）。
+    flush_ack: AtomicBool,
     /// 播放是否已停在末尾（EOF 排空完成 / 解码致命错误 / 加载失败）。
     /// `signal_playback_finished` 置位，解码恢复（Load / Seek / 无缝切换）清零。
     /// 与 playback_finished 的区别：后者是一次性边沿信号（音频线程消费即清），
@@ -284,6 +326,8 @@ pub(super) struct SharedState {
     /// 每槽独立参数（Arc 共享给插件宿主薄适配写入）+ 占用标志（音频线程读）。
     eq_slots: [std::sync::Arc<self::equalizer::EqParams>; self::equalizer::EQ_SLOTS],
     filter_slots: [std::sync::Arc<self::filter::FilterParams>; self::filter::FILTER_SLOTS],
+    /// 滤波器槽位占用标志；与参数是否启用分离，分配必须原子完成。
+    filter_slot_used: [AtomicBool; self::filter::FILTER_SLOTS],
     eq_slot_used: [AtomicBool; self::equalizer::EQ_SLOTS],
     /// 压缩器槽位池：同均衡器。
     comp_slots: [std::sync::Arc<self::compressor::CompressorParams>; self::compressor::COMP_SLOTS],
@@ -303,6 +347,7 @@ impl Default for SharedState {
             is_playing: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
             playback_finished: AtomicBool::new(false),
+            flush_ack: AtomicBool::new(true),
             at_eof: AtomicBool::new(false),
             level_lr: [AtomicU32::new(0), AtomicU32::new(0)],
             spectrum_lr: [
@@ -323,6 +368,7 @@ impl Default for SharedState {
             filter_slots: std::array::from_fn(|_| {
                 std::sync::Arc::new(self::filter::FilterParams::default())
             }),
+            filter_slot_used: std::array::from_fn(|_| AtomicBool::new(false)),
             eq_slots: std::array::from_fn(|_| {
                 std::sync::Arc::new(self::equalizer::EqParams::default())
             }),
@@ -345,6 +391,10 @@ impl SharedState {
     /// 累加已播放帧数（音频回调调用）。
     pub(super) fn add_frames(&self, frames: u64) {
         self.frames_played.fetch_add(frames, Ordering::Relaxed);
+    }
+    /// 已播放帧数（设备率帧；`reset_position` 清零）。
+    pub(super) fn frames_played(&self) -> u64 {
+        self.frames_played.load(Ordering::Relaxed)
     }
     /// 当前进度秒数 = base + frames / sample_rate。
     pub(super) fn position(&self, sample_rate: u32) -> f64 {
@@ -436,13 +486,23 @@ impl SharedState {
     pub(super) fn is_playing(&self) -> bool {
         self.is_playing.load(Ordering::Relaxed)
     }
-    /// 递增冲刷世代（换曲/seek 时调用），通知回调清空缓冲。
+    /// 递增冲刷世代（换曲/seek 时调用），通知回调清空缓冲；同时复位
+    /// 清环确认标志——audio_loop 在发 Load 前应等回调 ack（bounded）。
     pub(super) fn bump_flush(&self) -> u64 {
+        self.flush_ack.store(false, Ordering::Relaxed);
         self.flush_epoch.fetch_add(1, Ordering::Relaxed) + 1
     }
     /// 读取当前冲刷世代（回调对比检测变化）。
     pub(super) fn flush_epoch(&self) -> u64 {
         self.flush_epoch.load(Ordering::Relaxed)
+    }
+    /// 回调清环完成确认（flush 分支调用）。
+    pub(super) fn ack_flush(&self) {
+        self.flush_ack.store(true, Ordering::Relaxed);
+    }
+    /// 清环确认是否到位。
+    pub(super) fn flush_acked(&self) -> bool {
+        self.flush_ack.load(Ordering::Relaxed)
     }
     /// 通知音频线程"解码已结束"（EOF 或致命错误）。由解码线程调用。
     /// 同时置末尾态（`at_eof`）——所有「播放走到尽头」的路径都经本函数，
@@ -584,9 +644,9 @@ impl SharedState {
         self.eq_slot_used[slot].load(Ordering::Relaxed)
     }
     /// 压缩器槽位参数。
-    /// 滤波器槽位是否已被使用。
+    /// 滤波器槽位是否已分配；参数是否启用只决定 DSP 是否生效。
     pub(super) fn filter_slot_used(&self, slot: usize) -> bool {
-        self.filter_slots[slot].enabled()
+        self.filter_slot_used[slot].load(Ordering::Relaxed)
     }
 
     /// 取滤波器槽位参数只读引用。
@@ -628,6 +688,20 @@ impl SharedState {
         }
         None
     }
+    /// 分配一个滤波器槽位：以原子占用标志防止并发重复分配。
+    pub(super) fn alloc_filter_slot(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<self::filter::FilterParams>)> {
+        for (i, flag) in self.filter_slot_used.iter().enumerate() {
+            if flag
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some((i as u32, self.filter_slots[i].clone()));
+            }
+        }
+        None
+    }
     /// 释放均衡器槽位（卸载插件时调用）：标记未占用并重置参数。
     pub(super) fn free_eq_slot(&self, slot: u32) {
         if (slot as usize) < self.eq_slots.len() {
@@ -640,6 +714,13 @@ impl SharedState {
         if (slot as usize) < self.comp_slots.len() {
             self.comp_slots[slot as usize].reset();
             self.comp_slot_used[slot as usize].store(false, Ordering::Relaxed);
+        }
+    }
+    /// 释放滤波器槽位：复位参数后开放重新分配。
+    pub(super) fn free_filter_slot(&self, slot: u32) {
+        if (slot as usize) < self.filter_slots.len() {
+            self.filter_slots[slot as usize].reset();
+            self.filter_slot_used[slot as usize].store(false, Ordering::Relaxed);
         }
     }
 }
@@ -669,6 +750,24 @@ pub struct Engine {
 impl Engine {
     /// 启动音频引擎（创建音频线程与解码线程），立即返回。
     pub fn new(initial_volume: f32) -> Result<Self, Box<dyn std::error::Error>> {
+        #[cfg(not(target_env = "ohos"))]
+        {
+            Self::new_with_backend(initial_volume, output::default_backend())
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            let _ = initial_volume;
+            Err("鸿蒙需要由原生壳提供 OHAudio 输出后端".into())
+        }
+    }
+
+    /// 使用平台输出后端启动同一解码与 DSP 引擎。
+    ///
+    /// 桌面和 Android 的 `new` 使用 cpal；鸿蒙原生壳在此注入 OHAudio。
+    pub fn new_with_backend(
+        initial_volume: f32,
+        backend: Box<dyn output::OutputBackend>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let state = Arc::new(SharedState::default());
         state.set_volume(initial_volume);
         state.set_playing(false);
@@ -681,6 +780,7 @@ impl Engine {
 
         // 启动音频线程（内部再 spawn 解码线程）
         let sample_rate = self::engine_thread::spawn_threads(
+            backend,
             cmd_rx,
             Arc::clone(&state),
             finished_tx,
@@ -709,6 +809,12 @@ impl Engine {
             self.state
                 .set_last_error("音频线程已退出，命令未送达".to_string());
         }
+    }
+
+    /// 写入一个输入校验或平台边界错误，不发起播放动作。
+    /// 供 FFI 在构造描述符等所有权对象之前拒绝非法输入。
+    pub fn report_error(&self, message: impl Into<String>) {
+        self.state.set_last_error(message.into());
     }
 
     /// 当前播放进度（秒）。
@@ -770,20 +876,26 @@ impl Engine {
     /// 读取系统设备列表，不触碰音频线程；UI 设置菜单用。
     /// 无可用设备时返回空列表。
     pub fn output_devices() -> Vec<String> {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        let mut names: Vec<String> = host
-            .output_devices()
-            .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
-            .unwrap_or_default();
-        // 默认设备排最前（UI 的「当前」指示）
-        if let Some(default) = host.default_output_device() {
-            if let Ok(name) = default.name() {
-                names.retain(|n| n != &name);
-                names.insert(0, name);
+        #[cfg(not(target_env = "ohos"))]
+        {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            let host = cpal::default_host();
+            let mut names: Vec<String> = host
+                .output_devices()
+                .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+                .unwrap_or_default();
+            if let Some(default) = host.default_output_device() {
+                if let Ok(name) = default.name() {
+                    names.retain(|n| n != &name);
+                    names.insert(0, name);
+                }
             }
+            names
         }
-        names
+        #[cfg(target_env = "ohos")]
+        {
+            Vec::new()
+        }
     }
 
     /// 播放是否已停在末尾（EOF 排空完成 / 解码错误后未恢复）。
@@ -837,12 +949,7 @@ impl Engine {
 
     /// 分配一个空闲滤波器槽位（返回槽位号 + 参数引用）。
     pub fn alloc_filter_slot(&self) -> Option<(u32, std::sync::Arc<self::filter::FilterParams>)> {
-        for (i, slot) in self.state.filter_slots.iter().enumerate() {
-            if !slot.enabled() {
-                return Some((i as u32, slot.clone()));
-            }
-        }
-        None
+        self.state.alloc_filter_slot()
     }
 
     /// 取全部均衡器槽位参数引用（只读快照）。
@@ -880,6 +987,11 @@ impl Engine {
     /// 释放压缩器槽位。
     pub fn free_compressor_slot(&self, slot: u32) {
         self.state.free_comp_slot(slot);
+    }
+
+    /// 释放滤波器槽位：复位参数后开放重新分配。
+    pub fn free_filter_slot(&self, slot: u32) {
+        self.state.free_filter_slot(slot);
     }
 
     /// 写某均衡器槽位某段增益（dB，钳制 ±12）；越界返回 false。
@@ -1073,5 +1185,19 @@ mod tests {
 
         let (slot2, _) = st.alloc_comp_slot().expect("释放后可复用");
         assert_eq!(slot2, slot);
+    }
+
+    #[test]
+    fn filter_slot_alloc_free_uses_independent_occupancy() {
+        let st = SharedState::default();
+        let (first, params) = st.alloc_filter_slot().expect("首个滤波槽位");
+        let (second, _) = st.alloc_filter_slot().expect("第二个滤波槽位");
+        assert_ne!(first, second, "分配不能落到同一槽位");
+        params.set_enabled(false);
+        st.free_filter_slot(first);
+        assert!(!st.filter_slot_used(first as usize));
+        assert!(!params.enabled(), "释放后参数应恢复默认关闭");
+        let (reused, _) = st.alloc_filter_slot().expect("释放后可复用");
+        assert_eq!(reused, first);
     }
 }
