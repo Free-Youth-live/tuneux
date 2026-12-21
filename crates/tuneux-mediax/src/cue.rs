@@ -443,7 +443,8 @@ pub fn cue_items_from(path: &Path, md: &TrackMetadata) -> CueExpansion {
     };
     match resolve_audio_path(&cue_path, &sheet) {
         Some(p) if p.as_path() != path => {
-            let md2 = TrackMetadata::from_file(&p);
+            // 分轨条目不携带封面（展示层另加载），探测无需解码封面。
+            let md2 = TrackMetadata::from_file_without_cover(&p);
             expand_sheet(&sheet, &p, &md2)
         }
         _ => expand_sheet(&sheet, path, md),
@@ -457,7 +458,8 @@ pub fn cue_items_from(path: &Path, md: &TrackMetadata) -> CueExpansion {
 pub fn cue_items_from_cue_file(cue_path: &Path) -> Option<(Vec<PlaylistItem>, usize, PathBuf)> {
     let sheet = read_cue_sheet(cue_path)?;
     let audio_path = resolve_audio_path(cue_path, &sheet)?;
-    let md = TrackMetadata::from_file(&audio_path);
+    // 分轨条目不携带封面（展示层另加载），探测无需解码封面。
+    let md = TrackMetadata::from_file_without_cover(&audio_path);
     let (items, skipped) = expand_sheet(&sheet, &audio_path, &md);
     if items.is_empty() {
         return None;
@@ -480,7 +482,8 @@ pub fn build_items_for_paths(
     for path in paths {
         let (md, from_probe) = match cache.get(path) {
             Some(cached) => (cached.clone(), false),
-            None => (TrackMetadata::from_file(path), true),
+            // 导入路径缓存只存标签（下方 cover=None），探测无需解码封面。
+            None => (TrackMetadata::from_file_without_cover(path), true),
         };
         let (expanded, skipped) = cue_items_from(path, &md);
         skipped_total += skipped;

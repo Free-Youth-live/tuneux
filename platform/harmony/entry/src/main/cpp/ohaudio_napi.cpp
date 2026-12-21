@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 // hilog 约定：LOG_DOMAIN / LOG_TAG 需在包含 <hilog/log.h> 之前定义（头文件以 #ifndef 兜底）。
 // domain 取 0x0001，与 ArkTS 侧 hilog 的 domain 0x0000 区开，便于按域过滤。
@@ -56,6 +57,14 @@ struct NativeSnapshot {
     uint8_t bitstream;
 };
 
+// 与 Rust 侧 ffilayerx::ohos::NativeTags 逐字段对应（repr(C)）。
+struct NativeTags {
+    char* title;
+    char* artist;
+    char* album;
+    int32_t track_number;
+};
+
 using WriteCallback = void (*)(void*, float*, size_t);
 using DropCallback = void (*)(void*);
 
@@ -73,22 +82,30 @@ OH_AudioData_Callback_Result onWriteData(
     OH_AudioRenderer*, void* userData, void* audioData, int32_t audioDataSize) {
     auto* stream = static_cast<NativeStream*>(userData);
     auto* output = static_cast<int16_t*>(audioData);
-    if (stream == nullptr || stream->write == nullptr || stream->channels <= 0 || audioDataSize <= 0) {
+    if (stream == nullptr || stream->write == nullptr || stream->channels <= 0 || audioDataSize <= 0
+        || stream->scratch.empty()) {
         return AUDIO_DATA_CALLBACK_RESULT_INVALID;
     }
-    const size_t frames = static_cast<size_t>(audioDataSize) / (stream->channels * sizeof(int16_t));
-    const size_t samples = frames * stream->channels;
-    if (samples > stream->scratch.size()) {
-        // 系统可能给出比 SetFrameSizeInCallback 更大的回调；扩容后继续交给
-        // 内核写回调，不能整帧静音造成进度停顿。
-        stream->scratch.resize(samples, 0.0f);
+    const size_t channels = static_cast<size_t>(stream->channels);
+    const size_t frames = static_cast<size_t>(audioDataSize) / (channels * sizeof(int16_t));
+    const size_t totalSamples = frames * channels;
+    // 实时回调严禁堆分配（不 resize）：单次回调若超过建流时预分配的 scratch，
+    // 按帧对齐定长分块循环拉取并转换，兼顾零分配与超大回调不丢帧。
+    const size_t maxChunk = (stream->scratch.size() / channels) * channels;
+    if (maxChunk == 0) {
+        return AUDIO_DATA_CALLBACK_RESULT_INVALID;
     }
-    stream->write(stream->userdata, stream->scratch.data(), samples);
-    for (size_t i = 0; i < samples; ++i) {
-        const float sample = std::isfinite(stream->scratch[i])
-            ? std::clamp(stream->scratch[i], -1.0f, 1.0f)
-            : 0.0f;
-        output[i] = static_cast<int16_t>(std::lrintf(sample * 32767.0f));
+    size_t offset = 0;
+    while (offset < totalSamples) {
+        const size_t chunk = std::min(totalSamples - offset, maxChunk);
+        stream->write(stream->userdata, stream->scratch.data(), chunk);
+        for (size_t i = 0; i < chunk; ++i) {
+            const float sample = std::isfinite(stream->scratch[i])
+                ? std::clamp(stream->scratch[i], -1.0f, 1.0f)
+                : 0.0f;
+            output[offset + i] = static_cast<int16_t>(std::lrintf(sample * 32767.0f));
+        }
+        offset += chunk;
     }
     return AUDIO_DATA_CALLBACK_RESULT_VALID;
 }
@@ -144,7 +161,9 @@ void* tuneux_ohos_native_create(NativeConfig requested, NativeConfig* actual) {
     }
     actual->bufferFrames = bufferFrames;
     stream->channels = actual->channels;
-    stream->scratch.resize(static_cast<size_t>(bufferFrames) * stream->channels, 0.0f);
+    // 建流期一次性预分配定长浮点缓冲（至少 4096 帧），实时回调只分块复用、绝不扩容。
+    const int32_t scratchFrames = std::max<int32_t>(bufferFrames, 4096);
+    stream->scratch.assign(static_cast<size_t>(scratchFrames) * stream->channels, 0.0f);
     return stream;
 }
 
@@ -162,6 +181,12 @@ int32_t tuneux_ohos_native_start(void* handle) {
     auto* stream = static_cast<NativeStream*>(handle);
     if (stream == nullptr || stream->renderer == nullptr || stream->write == nullptr) return -1;
     const int32_t before = rendererState(stream->renderer);
+    // 启动操作必须幂等：播放中切到同采样率曲目时引擎复用仍在 RUNNING 的流，
+    // 再次调用 OH_AudioRenderer_Start 会返回状态码 2；已在运行直接视为成功。
+    if (before == AUDIOSTREAM_STATE_RUNNING) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "Start: already RUNNING (idempotent)");
+        return AUDIOSTREAM_SUCCESS;
+    }
     const int32_t result = OH_AudioRenderer_Start(stream->renderer);
     // 诊断：记录调用前的流状态与结果码，用于定位暂停后恢复失败的原因。
     OH_LOG_Print(LOG_APP, result == AUDIOSTREAM_SUCCESS ? LOG_INFO : LOG_ERROR, LOG_DOMAIN, LOG_TAG,
@@ -174,6 +199,11 @@ int32_t tuneux_ohos_native_pause(void* handle) {
     auto* stream = static_cast<NativeStream*>(handle);
     if (stream == nullptr || stream->renderer == nullptr) return -1;
     const int32_t before = rendererState(stream->renderer);
+    // 与 Start 同口径的幂等：重复暂停一个已处于 PAUSED 的流不算错误。
+    if (before == AUDIOSTREAM_STATE_PAUSED) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "Pause: already PAUSED (idempotent)");
+        return AUDIOSTREAM_SUCCESS;
+    }
     const int32_t result = OH_AudioRenderer_Pause(stream->renderer);
     OH_LOG_Print(LOG_APP, result == AUDIOSTREAM_SUCCESS ? LOG_INFO : LOG_ERROR, LOG_DOMAIN, LOG_TAG,
         "Pause: before=%{public}s(%{public}d) result=%{public}d after=%{public}s", stateName(before), before, result,
@@ -195,6 +225,7 @@ void tuneux_ohos_native_destroy(void* handle) {
     destroyStream(static_cast<NativeStream*>(handle));
 }
 
+int32_t tuneux_ohos_enable_log(const char* path);
 int32_t tuneux_ohos_play(const char* path);
 int32_t tuneux_ohos_play_fd(int32_t fd, const char* hint);
 uint32_t tuneux_ohos_ffi_abi();
@@ -205,6 +236,11 @@ int32_t tuneux_ohos_snapshot(NativeSnapshot* snapshot);
 int32_t tuneux_ohos_take_error(char* buffer, size_t capacity);
 int32_t tuneux_ohos_fingerprint_start(const char* path);
 int32_t tuneux_ohos_fingerprint_result(char* buffer, size_t capacity);
+// 文件内部标签：字符串由 Rust 侧分配，用完经 tuneux_ohos_free_tags 归还；
+// 返回 0 表示已读取，负数为失败（失败时结构各指针为空）。
+int32_t tuneux_ohos_probe_path(const char* path, NativeTags* out);
+int32_t tuneux_ohos_probe_fd(int32_t fd, const char* hint, NativeTags* out);
+void tuneux_ohos_free_tags(NativeTags tags);
 
 } // extern "C"
 
@@ -214,6 +250,18 @@ napi_value makeInt(napi_env env, int32_t value) {
     napi_value result;
     napi_create_int32(env, value, &result);
     return result;
+}
+
+napi_value enableLog(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1) return makeInt(env, -1);
+    size_t length = 0;
+    napi_get_value_string_utf8(env, args[0], nullptr, 0, &length);
+    std::string path(length + 1, '\0');
+    napi_get_value_string_utf8(env, args[0], path.data(), path.size(), &length);
+    return makeInt(env, tuneux_ohos_enable_log(path.c_str()));
 }
 
 napi_value play(napi_env env, napi_callback_info info) {
@@ -251,7 +299,11 @@ napi_value playFd(napi_env env, napi_callback_info info) {
         return result;
     }
     int32_t fd = -1;
-    napi_get_value_int32(env, args[0], &fd);
+    if (napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0) {
+        napi_value result;
+        napi_create_string_utf8(env, "无效的文件描述符", NAPI_AUTO_LENGTH, &result);
+        return result;
+    }
     size_t length = 0;
     napi_get_value_string_utf8(env, args[1], nullptr, 0, &length);
     std::string hint(length + 1, '\0');
@@ -338,8 +390,80 @@ napi_value fingerprintResult(napi_env env, napi_callback_info) {
     return value;
 }
 
+napi_value stringOrNull(napi_env env, const char* text) {
+    napi_value value;
+    if (text == nullptr || text[0] == '\0') {
+        napi_get_null(env, &value);
+        return value;
+    }
+    napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &value);
+    return value;
+}
+
+// 把 Rust 侧标签转成 ArkTS 对象并立即归还原生字符串；标题 / 艺人 / 专辑缺失时为 null，
+// 由界面层决定回退（标题回退文件名，其余留空）。
+napi_value tagsObject(napi_env env, NativeTags& tags) {
+    napi_value object;
+    napi_create_object(env, &object);
+    napi_set_named_property(env, object, "title", stringOrNull(env, tags.title));
+    napi_set_named_property(env, object, "artist", stringOrNull(env, tags.artist));
+    napi_set_named_property(env, object, "album", stringOrNull(env, tags.album));
+    setNumber(env, object, "trackNumber", tags.track_number);
+    tuneux_ohos_free_tags(tags);
+    tags = NativeTags{};
+    return object;
+}
+
+napi_value probePath(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1) return makeInt(env, -1);
+    size_t length = 0;
+    napi_get_value_string_utf8(env, args[0], nullptr, 0, &length);
+    std::string path(length + 1, '\0');
+    napi_get_value_string_utf8(env, args[0], path.data(), path.size(), &length);
+    NativeTags tags{};
+    if (tuneux_ohos_probe_path(path.c_str(), &tags) != 0) {
+        tuneux_ohos_free_tags(tags);
+        return makeInt(env, -2);
+    }
+    return tagsObject(env, tags);
+}
+
+napi_value probeFd(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc != 2) {
+        return makeInt(env, -1);
+    }
+    int32_t fd = -1;
+    if (napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0) {
+        return makeInt(env, -1);
+    }
+    auto closeAndFail = [&](int32_t code) {
+        close(fd);
+        return makeInt(env, code);
+    };
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &length) != napi_ok) {
+        return closeAndFail(-2);
+    }
+    std::string hint(length + 1, '\0');
+    if (napi_get_value_string_utf8(env, args[1], hint.data(), hint.size(), &length) != napi_ok) {
+        return closeAndFail(-2);
+    }
+    NativeTags tags{};
+    if (tuneux_ohos_probe_fd(fd, hint.c_str(), &tags) != 0) {
+        tuneux_ohos_free_tags(tags);
+        return makeInt(env, -2);
+    }
+    return tagsObject(env, tags);
+}
+
 napi_value init(napi_env env, napi_value exports) {
     const napi_property_descriptor properties[] = {
+        {"enableLog", nullptr, enableLog, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"play", nullptr, play, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"playFd", nullptr, playFd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"abi", nullptr, abi, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -349,6 +473,8 @@ napi_value init(napi_env env, napi_value exports) {
         {"snapshot", nullptr, snapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fingerprintStart", nullptr, fingerprintStart, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fingerprintResult", nullptr, fingerprintResult, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probePath", nullptr, probePath, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeFd", nullptr, probeFd, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties);
     return exports;

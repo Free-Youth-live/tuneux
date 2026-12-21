@@ -13,7 +13,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::App;
 use crate::config::Config;
-use crate::playlist::PlaylistRow;
+use crate::playlist::{Panel, PlaylistRow};
 
 /// 双击判定窗口（毫秒）。
 const DOUBLE_CLICK_MS: u64 = 400;
@@ -31,6 +31,14 @@ impl App {
     pub fn handle_mouse(&mut self, me: MouseEvent, config: &mut Config) {
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.menu_dialog.is_some() {
+                    self.mouse_menu_dialog_down(&me, config);
+                    return;
+                }
+                if self.file_picker.is_some() {
+                    self.mouse_file_picker_down(&me, config);
+                    return;
+                }
                 // 菜单栏（顶部行 0）：点击标题打开菜单
                 if me.row == 0 {
                     self.mouse_menu_bar(me.column, config);
@@ -100,8 +108,24 @@ impl App {
                 }
                 self.mouse_down(&me, config);
             }
-            MouseEventKind::ScrollUp => self.mouse_wheel(&me, -1),
-            MouseEventKind::ScrollDown => self.mouse_wheel(&me, 1),
+            MouseEventKind::ScrollUp => {
+                if self.menu_dialog.is_some() {
+                    self.menu_dialog_scroll(-1, config);
+                } else if self.file_picker.is_some() {
+                    self.mouse_file_picker_wheel(-1);
+                } else {
+                    self.mouse_wheel(&me, -1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.menu_dialog.is_some() {
+                    self.menu_dialog_scroll(1, config);
+                } else if self.file_picker.is_some() {
+                    self.mouse_file_picker_wheel(1);
+                } else {
+                    self.mouse_wheel(&me, 1);
+                }
+            }
             _ => {}
         }
     }
@@ -124,9 +148,66 @@ impl App {
         }
     }
 
+    fn mouse_menu_dialog_down(&mut self, me: &MouseEvent, config: &mut Config) {
+        let rect = self.menu_dialog_list_rect.get();
+        if !rect.contains(Position::new(me.column, me.row)) {
+            return;
+        }
+        let Some(dialog) = self.menu_dialog.as_ref() else {
+            return;
+        };
+        let start = dialog
+            .selected
+            .saturating_sub(super::file_picker::VISIBLE_ROWS - 1);
+        if let Some(index) = row_index(rect, start, me.row) {
+            self.activate_menu_dialog_mouse(index, config);
+        }
+    }
+
+    fn mouse_file_picker_down(&mut self, me: &MouseEvent, config: &mut Config) {
+        let now = Instant::now();
+        let double_click = matches!(
+            self.last_click,
+            Some((time, x, y))
+                if now.duration_since(time) < Duration::from_millis(DOUBLE_CLICK_MS)
+                    && x == me.column
+                    && y == me.row
+        );
+        self.last_click = Some((now, me.column, me.row));
+        let rect = self.file_picker_list_rect.get();
+        if !rect.contains(Position::new(me.column, me.row)) {
+            return;
+        }
+        let Some(picker) = self.file_picker.as_ref() else {
+            return;
+        };
+        let Some(index) = row_index(rect, picker.scroll(), me.row) else {
+            return;
+        };
+        self.activate_file_picker_mouse(index, double_click, config);
+    }
+
+    fn mouse_file_picker_wheel(&mut self, direction: i32) {
+        let Some(picker) = self.file_picker.as_mut() else {
+            return;
+        };
+        let count = picker.entries().len();
+        if count == 0 {
+            return;
+        }
+        let next = if direction < 0 {
+            picker.selected().saturating_sub(WHEEL_STEP)
+        } else {
+            (picker.selected() + WHEEL_STEP).min(count - 1)
+        };
+        picker.select(next);
+        picker.center_on_selected(super::file_picker::VISIBLE_ROWS);
+    }
+
     /// 滚轮：选中移动 WHEEL_STEP 行并滚入可视窗（TUI 无自由滚动状态，
     /// 选中驱动滚动是诚实语义；与键盘上下键同口径）。
     fn mouse_wheel(&mut self, me: &MouseEvent, dir: i32) {
+        self.keep_scroll_after_click = false;
         let pos = Position::new(me.column, me.row);
         if self.browser_list_rect.get().contains(pos) {
             let n = self.browser.entries().len();
@@ -176,7 +257,9 @@ impl App {
                 return;
             };
             if idx < self.browser.entries().len() {
+                self.focus = Panel::Browser;
                 self.browser.select(idx);
+                self.keep_scroll_after_click = !dbl;
                 if dbl {
                     self.handle_browser_enter(config);
                 }
@@ -189,16 +272,19 @@ impl App {
             let Some(ri) = row_index(prect, self.playlist.scroll(), y) else {
                 return;
             };
+            self.focus = Panel::Playlist;
             match rows.get(ri) {
                 Some(PlaylistRow::Track { item_index }) => {
                     let item = *item_index;
                     self.playlist.set_selected(item);
+                    self.keep_scroll_after_click = !dbl;
                     if dbl {
                         self.play_manually_and_update_current(item, config);
                     }
                 }
                 Some(PlaylistRow::AlbumHeader { album, .. }) => {
                     let album = album.clone();
+                    self.keep_scroll_after_click = true;
                     self.playlist.toggle_album(&album);
                 }
                 None => {}

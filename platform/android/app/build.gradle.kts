@@ -12,6 +12,9 @@ android {
     defaultConfig {
         minSdk = 29
         targetSdk = 36
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
     buildFeatures {
         compose = true
@@ -24,6 +27,7 @@ android {
         getByName("main") {
             // UniFFI 生成的 Kotlin 绑定（uniffi-bindgen 0.32.2，与运行时同版）。
             kotlin.srcDir("generated")
+            assets.srcDir("$buildDir/ffmpeg-assets")
         }
     }
 }

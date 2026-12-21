@@ -1,4 +1,4 @@
-import { Breakpoint, BREAKPOINT_VALUES, navAtSide } from '../model/Breakpoint';
+import { Breakpoint, BREAKPOINT_VALUES, breakpointForWidth, navAtSide, tabletLandscape } from '../model/Breakpoint';
 import { Theme } from '../model/Theme';
 import { PlayerModel } from '../model/PlayerModel';
 import { NowPlayingPage } from './NowPlaying';
@@ -6,6 +6,7 @@ import { PlaylistPage } from './Playlist';
 import { LibraryPage } from './Library';
 import { BrowsePage } from './Browse';
 import { SettingsPage } from './Settings';
+import { TabletShell } from './TabletShell';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import fs from '@ohos.file.fs';
@@ -33,6 +34,7 @@ const SIDE_ITEM_HINSET: number = 16;
  * 应用外壳（阶段 1）：断点驱动的响应式框架。
  * 窄屏（xs–md）：内容占满，一级导航在底部。
  * 宽屏（lg–xl）：一级导航占左侧 2 列，内容占其余列。
+ * 平板与大折叠横屏（横向、短边 ≥600vp、宽 ≥700vp）：改用与 PC 同骨架的平板外壳（TabletShell）。
  * 断点取自窗口宽度而非设备类型，折叠、分屏、自由多窗均随宽度切换。
  */
 @Entry
@@ -45,6 +47,11 @@ struct Index {
   @State flacSamplePath: string = '';
   /** 必须是装饰过的观察属性，才能作为子组件 @ObjectLink 的数据源。 */
   @State player: PlayerModel = new PlayerModel();
+  /** 内容区尺寸（vp），用于平板 / 大折叠横屏判定。 */
+  @State areaW: number = 0;
+  @State areaH: number = 0;
+  /** 平板外壳上叠加的全屏页面（侧栏入口）；空串表示不叠加。 */
+  @State tabletOverlay: string = '';
 
   aboutToAppear(): void {
     this.prepareSample();
@@ -72,6 +79,7 @@ struct Index {
   private async prepareSample(): Promise<void> {
     const context: common.UIAbilityContext =
       this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.player.enableLog(`${context.filesDir}/logs/tuneux-x.log`);
     this.samplePath = await this.releaseRawFile(context, 'tuneux-stage0.wav', 'tuneux-stage0.wav');
     this.flacSamplePath =
       await this.releaseRawFile(context, 'tuneux-flac-16-44.flac', '测试样本 - 无损 16位 44.1kHz.flac');
@@ -170,6 +178,34 @@ struct Index {
   }
 
   build() {
+    Stack() {
+      if (tabletLandscape(this.areaW, this.areaH)) {
+        // 平板与大折叠横屏（提案 `20261220_004` §四）：PC 同骨架外壳；其余形态走原有断点外壳。
+        TabletShell({
+          bp: this.bp,
+          player: this.player,
+          overlayPage: $tabletOverlay,
+          samplePath: this.samplePath,
+          flacSamplePath: this.flacSamplePath
+        })
+      } else {
+        this.phoneShell()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Theme.bg)
+    .onAreaChange((_oldValue: Area, newValue: Area) => {
+      this.areaW = Number(newValue.width);
+      this.areaH = Number(newValue.height);
+      // 断点按窗口宽度同步：平板外壳不挂 GridRow，onBreakpointChange 不会触发。
+      this.bp = breakpointForWidth(this.areaW);
+    })
+  }
+
+  /** 手机 / 竖屏的断点外壳：窄屏底部导航，宽屏左侧导航。 */
+  @Builder
+  phoneShell() {
     GridRow({ columns: 12, breakpoints: { value: BREAKPOINT_VALUES } }) {
       // 左列：宽屏为侧边导航；窄屏不占列（span 为 0）并隐藏。
       GridCol({ span: { xs: 0, sm: 0, md: 0, lg: 2, xl: 2 } }) {

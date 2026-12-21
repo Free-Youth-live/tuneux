@@ -32,8 +32,9 @@ use tuneux_mediax::lyrics;
 
 use self::gauge::draw_gauge_panel;
 use self::popup::{
-    draw_about, draw_bookmarks, draw_compressor, draw_equalizer, draw_lang_picker,
-    draw_plugin_manager, draw_properties, draw_shortcuts, draw_skin_picker,
+    draw_about, draw_bookmarks, draw_compressor, draw_equalizer, draw_file_picker,
+    draw_lang_picker, draw_menu_dialog, draw_plugin_manager, draw_properties, draw_shortcuts,
+    draw_skin_picker,
 };
 use self::spectrum::{
     draw_audio_panel, draw_band_column, draw_level_meter, draw_oscilloscope, draw_visual_panel,
@@ -100,12 +101,8 @@ fn draw_shadow(frame: &mut ratatui::Frame, box_area: Rect) {
 /// 秒数 → "m:ss"（超过 1 小时 "h:mm:ss"）。
 fn fmt_time(secs: f64) -> String {
     // 四舍五入到秒：避免 3.999 显示为 0:03 的观感问题；分解用共享数据层。
-    let (h, m, s) = tuneux_mediax::time::hms_parts((secs.max(0.0) + 0.5) as u64);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    // 取整与格式统一在 mediax（三产品同一实现）。
+    tuneux_mediax::time::fmt_clock(secs)
 }
 
 /// 按显示宽度截断到 max_w（CJK 全角字符按 2 计）。收口 displayx。
@@ -167,11 +164,16 @@ pub fn draw(
         .unwrap_or_default()
         .for_terminal(tuneux_displayx::env_truecolor());
     let area = frame.area();
+    app.spectrum_tick = tuneux_displayx::spectrum_time_now();
     // 鼠标命中矩形每帧重置（本帧未画的面板 = 不命中）
     app.browser_list_rect.set(ratatui::layout::Rect::default());
     app.menu_dropdown_rect.set(ratatui::layout::Rect::default());
     app.menu_sub_rect.set(ratatui::layout::Rect::default());
     app.playlist_list_rect.set(ratatui::layout::Rect::default());
+    app.file_picker_list_rect
+        .set(ratatui::layout::Rect::default());
+    app.menu_dialog_list_rect
+        .set(ratatui::layout::Rect::default());
     let m = layout_metrics(
         (area.width, area.height),
         app.spectrum_mode,
@@ -251,8 +253,6 @@ pub fn draw(
             draw_cover_browser(frame, vertical[2], app, &pal);
         }
     }
-    // 帧计数 +1，供频谱乱码字符随帧变化。
-    app.frame_tick = app.frame_tick.wrapping_add(1);
 
     draw_status_bar(frame, vertical[3], app, config, &pal);
     draw_fkey_bar(frame, vertical[4], &pal, &app.i18n);
@@ -351,6 +351,12 @@ pub fn draw(
     }
     if app.plugins_visible {
         draw_plugin_manager(frame, area, app, &pal);
+    }
+    if app.file_picker.is_some() {
+        draw_file_picker(frame, area, app, &pal);
+    }
+    if app.menu_dialog.is_some() {
+        draw_menu_dialog(frame, area, app, &pal, config);
     }
 }
 
@@ -577,20 +583,20 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     pal,
                     &app.spectrum_peaks,
                     dt,
                     &app.i18n,
                 );
             } else if app.spectrum_mode == SpectrumMode::Oscilloscope {
-                draw_oscilloscope(frame, area, &app.engine, pal, app.frame_tick, &app.i18n);
+                draw_oscilloscope(frame, area, &app.engine, pal, app.spectrum_tick, &app.i18n);
             } else if app.spectrum_mode == SpectrumMode::Plugin {
                 // 插件面板与 Full / 示波器同为整区早返（不与歌词分屏，
                 // 与下方 Hidden 分支的 Plugin 臂口径一致）。
                 draw_visual_panel(frame, area, &app.visual_text, pal, &app.i18n);
             } else if app.spectrum_mode == SpectrumMode::Gauge {
-                // 指针表（灰阶 2.5D 字符网格；与 Full 同为整区早返）
+                // 指针表（所有皮肤统一使用灰阶 2.5D 字符网格；与 Full 同为整区早返）
                 draw_gauge_panel(
                     frame,
                     area,
@@ -621,7 +627,7 @@ fn draw_playlist_or_spectrum(
                             frame,
                             left[1],
                             &app.engine,
-                            app.frame_tick,
+                            app.spectrum_tick,
                             pal,
                             &app.spectrum_peaks,
                             dt,
@@ -659,7 +665,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     split[1],
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     pal,
                     &app.spectrum_peaks,
                     dt,
@@ -671,7 +677,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     pal,
                     &app.spectrum_peaks,
                     dt,
@@ -679,7 +685,7 @@ fn draw_playlist_or_spectrum(
                 );
             }
             SpectrumMode::Oscilloscope => {
-                draw_oscilloscope(frame, area, &app.engine, pal, app.frame_tick, &app.i18n);
+                draw_oscilloscope(frame, area, &app.engine, pal, app.spectrum_tick, &app.i18n);
             }
             SpectrumMode::Plugin => {
                 draw_visual_panel(frame, area, &app.visual_text, pal, &app.i18n);
@@ -807,13 +813,61 @@ fn draw_playlist(
             count
         )
     } else {
-        format!(" {} · {} ", app.i18n.t("panel.playlist"), count)
+        // 与基础版同一格式「播放列表 (N)」（2026-12-20 统一；原为「播放列表 · N」）。
+        format!(" {} ({}) ", app.i18n.t("panel.playlist"), count)
     };
+    // 底部统计栏（占底边框，不占列表行数；三产品统一口径）：
+    // 「共 N 首 · 总时长」；过滤时「匹配 N / 共 M 首 · 总时长」。
+    // 时长未读齐显示 --:--（与组头同口径，不显示部分和）。
+    let durations: Vec<_> = app
+        .playlist
+        .items()
+        .iter()
+        .map(|item| {
+            tuneux_mediax::item_duration_triple(
+                item,
+                app.metadata_cache.get(&item.path).and_then(|m| m.duration),
+            )
+        })
+        .collect();
+    let summary = tuneux_mediax::playlist_summary(&durations, false);
+    let visible = if searching && !app.search_query.is_empty() {
+        Some(
+            rows.iter()
+                .filter(|r| matches!(r, PlaylistRow::Track { .. }))
+                .count(),
+        )
+    } else {
+        None
+    };
+    let time_label = if summary.complete {
+        fmt_time(summary.total_secs as f64)
+    } else {
+        "--:--".to_string()
+    };
+    let summary_fmt = app.i18n.t("group.list_summary");
+    let filtered_fmt = app.i18n.t("group.list_summary_filtered");
+    let stats = tuneux_mediax::playlist_summary_text(
+        &summary,
+        visible,
+        count,
+        &summary_fmt,
+        &filtered_fmt,
+        &time_label,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(pal.border_type)
         .border_style(panel_border(pal, focused))
         .title(title)
+        // 统计栏是次要信息：正文字色加 DIM（与本文件弹窗的次要文字同写法）。
+        .title_bottom(
+            Line::from(Span::styled(
+                format!(" {stats} "),
+                pal_style(pal.fg, pal.bg).add_modifier(Modifier::DIM),
+            ))
+            .alignment(Alignment::Right),
+        )
         .style(pal_style(None, pal.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -933,7 +987,66 @@ fn draw_playlist(
                     .i18n
                     .t("group.track_count")
                     .replace("{}", &track_indices.len().to_string());
-                let label = format!("{mark} {album_label} ({count_label})");
+                // 组头格式三产品统一：▾ 专辑 - 歌手 (N首) (总时长)。
+                // 歌手与时长的汇总都只基于元数据缓存，而缓存是逐步读齐的
+                //（后台预取 + 光标选中）——未读齐时不显示半截结论。
+                let durations: Vec<_> = track_indices
+                    .iter()
+                    .map(|&i| {
+                        app.playlist
+                            .items()
+                            .get(i)
+                            .map(|item| {
+                                // 文件时长口径：普通曲目与 CUE 末轨（无终点）都要
+                                // 用到；有显式终点的 CUE 取区间长度、不依赖它。
+                                let file_duration =
+                                    app.metadata_cache.get(&item.path).and_then(|m| m.duration);
+                                match &item.cue {
+                                    Some(cue) => (Some(cue.start_ms), cue.end_ms, file_duration),
+                                    None => (None, None, file_duration),
+                                }
+                            })
+                            .unwrap_or((None, None, None))
+                    })
+                    .collect();
+                let summary = tuneux_mediax::album_summary(
+                    &durations,
+                    // 切片越界即条目缺失。
+                    track_indices
+                        .iter()
+                        .any(|&i| i >= app.playlist.items().len()),
+                );
+                let artists = tuneux_mediax::album_artists(
+                    track_indices.iter().map(|&i| {
+                        app.playlist
+                            .items()
+                            .get(i)
+                            .and_then(|item| app.metadata_cache.get(&item.path))
+                            .and_then(|m| m.artist.as_deref())
+                    }),
+                    3,
+                );
+                // 歌手结论以「元数据读齐」为前提：只读到部分曲目时，歌手
+                // 名单是不完整的（4 位歌手只读到 2 位会显示「甲、乙」而非
+                // 「群星」）。未读齐一律留空，读齐后再下结论。
+                let artist_label = if !summary.complete {
+                    String::new()
+                } else if artists.is_various {
+                    app.i18n.t("group.various").into_owned()
+                } else if !artists.names.is_empty() {
+                    artists.names.join("、")
+                } else {
+                    app.i18n.t("group.unknown_artist").into_owned()
+                };
+                // 未读齐显示占位；预取池补齐后触发重绘。
+                let total_label = if summary.complete {
+                    fmt_time(summary.total_secs as f64)
+                } else {
+                    "--:--".to_string()
+                };
+                let label = format!(
+                    "{mark} {album_label} - {artist_label} ({count_label}) ({total_label})"
+                );
                 let is_sel =
                     matches!(app.playlist.selected(), Some(Selection::Album(a)) if a == album);
                 let mut st = pal_style(pal.fg, pal.bg).add_modifier(Modifier::BOLD);
@@ -1074,11 +1187,29 @@ fn draw_lyrics_panel(
 /// 专辑封面面板：halfblock 半块字符渲染（1 字符 = 2 垂直像素，近似正方形）。
 ///
 /// 占据左侧面板位置，`c` 键切换。无图时居中提示。
-fn cover_px(pal: &Palette, rgba: &image::RgbaImage, px: u32, py: u32, w: u32, h: u32) -> Color {
+/// 取像素的抽象：当前曲目封面用 `image::RgbaImage`，封面墙缩略图用
+/// mediax 的 `CoverImage`（不向渲染层泄露 image 类型）。单态泛型零开销。
+trait CoverPixels {
+    fn at(&self, x: u32, y: u32) -> [u8; 4];
+}
+
+impl CoverPixels for image::RgbaImage {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.get_pixel(x, y).0
+    }
+}
+
+impl CoverPixels for tuneux_mediax::CoverImage {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.pixel(x, y)
+    }
+}
+
+fn cover_px<T: CoverPixels>(pal: &Palette, rgba: &T, px: u32, py: u32, w: u32, h: u32) -> Color {
     if py >= h || px >= w {
         return cover_pixel(pal, 0, 0, 0, 0);
     }
-    let [r, g, b, a] = rgba.get_pixel(px, py).0;
+    let [r, g, b, a] = rgba.at(px, py);
     if a <= 128 {
         return cover_pixel(pal, 0, 0, 0, 0);
     }
@@ -1088,7 +1219,7 @@ fn cover_px(pal: &Palette, rgba: &image::RgbaImage, px: u32, py: u32, w: u32, h:
             let x = px as i32 + dx;
             let y = py as i32 + dy;
             if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
-                let [r, g, b, a] = rgba.get_pixel(x as u32, y as u32).0;
+                let [r, g, b, a] = rgba.at(x as u32, y as u32);
                 if a > 128 {
                     sr += r as u32;
                     sg += g as u32;
@@ -1195,9 +1326,11 @@ fn draw_cover_browser(frame: &mut ratatui::Frame, area: Rect, app: &mut App, pal
         return;
     }
 
-    // 网格：每格宽 14 字符（封面缩略 14×3 行 = 14×6 像素 + 专辑名 1 行）。
-    const CELL_W: u16 = 14;
-    const COVER_H: u16 = 3;
+    // 网格：每格宽 30 字符（封面 30×15 行 = 30×30 像素 + 专辑名 1 行）。
+    // 封面尺寸与 tuneux 一致（三产品统一口径）：30 列 × 15 行。
+    // 旧值 14 × 3 面积只有现在的一成；终端字符高宽比约 1:2，15 行 ≈ 正方形。
+    const CELL_W: u16 = 30;
+    const COVER_H: u16 = 15;
     let cell_h = COVER_H + 1;
     // 面板放不下一个整格（终端过窄 / 过矮）时直接不画：`.max(1)` 会让
     // cell_x + CELL_W 越过 inner 右边界，而 ratatui 只按整块 buffer 裁剪，
@@ -1207,19 +1340,17 @@ fn draw_cover_browser(frame: &mut ratatui::Frame, area: Rect, app: &mut App, pal
         return;
     }
     let cols = (inner.width / CELL_W) as usize;
-    let rows = (inner.height / cell_h) as usize;
-    let visible = cols * rows;
+    let visible_rows = (inner.height / cell_h) as usize;
+    let visible = cols * visible_rows;
     app.cover_browser_visible = visible;
-    // 列表变短（删曲/清空）后 sel/scroll 可能越界——渲染时钳到有效范围，
-    // 否则没有格子被高亮、Enter 走 albums.get(sel) 得 None 无反应。
+    app.cover_browser_cols = cols;
+    // 渲染前兜底（口径统一在 CoverGrid::normalize）：列表变短 / 窗口缩放后
+    // 越界的 sel/scroll 钳回，并保证选中项所在行可见。
     let count = albums.len();
-    if app.cover_browser_sel >= count {
-        app.cover_browser_sel = count.saturating_sub(1);
-    }
-    if app.cover_browser_scroll >= count {
-        app.cover_browser_scroll = count.saturating_sub(1);
-    }
-    let start = app.cover_browser_scroll.min(albums.len().saturating_sub(1));
+    let grid = tuneux_mediax::CoverGrid::new(cols, visible, count);
+    (app.cover_browser_sel, app.cover_browser_scroll) =
+        grid.normalize(app.cover_browser_sel, app.cover_browser_scroll);
+    let start = (app.cover_browser_scroll * cols).min(count);
     let end = (start + visible).min(albums.len());
     let base = pal_style(pal.fg, pal.bg);
 
@@ -1232,9 +1363,11 @@ fn draw_cover_browser(frame: &mut ratatui::Frame, area: Rect, app: &mut App, pal
         let selected = idx == app.cover_browser_sel;
 
         // 封面缩略图（halfblock）：按路径 + 目标尺寸取缓存缩略图（首帧解码后复用）。
-        let thumb = app.cover_grid_thumb(path, CELL_W as u32, (COVER_H as u32) * 2);
+        let thumb = app
+            .cover_thumbs
+            .thumb(path, CELL_W as u32, (COVER_H as u32) * 2);
         if let Some(rgba) = thumb {
-            let (dw, dh) = (rgba.width(), rgba.height());
+            let (dw, dh) = (rgba.width, rgba.height);
             // 封面水平居中（字符列）；halfblock 让 dh 像素 = dh.div_ceil(2) 字符行，
             // 再在 COVER_H 行内垂直居中。
             let cover_x = (CELL_W as u32).saturating_sub(dw) / 2;
@@ -1310,7 +1443,7 @@ fn draw_now_playing(frame: &mut ratatui::Frame, area: Rect, app: &App, pal: &Pal
         frame,
         columns[1],
         &app.engine,
-        app.frame_tick,
+        app.spectrum_tick,
         pal,
         &app.i18n,
     );
@@ -1318,7 +1451,7 @@ fn draw_now_playing(frame: &mut ratatui::Frame, area: Rect, app: &App, pal: &Pal
         frame,
         columns[2],
         &app.engine,
-        app.frame_tick,
+        app.spectrum_tick,
         pal,
         &app.i18n,
     );
@@ -1603,6 +1736,156 @@ mod tests {
     use super::*;
     use crate::tui::app::SearchTarget;
 
+    /// 列表底部统计栏（占面板底边框；三产品统一口径）。
+    ///
+    /// 离屏渲染真实界面，读底边框那一行：读齐显示「共 N 首 · 总时长」且
+    /// 靠右；时长未读齐显示 `--:--`。
+    #[test]
+    fn playlist_footer_summarizes_count_and_total_duration() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mk = |n: &str, t: u32| crate::playlist::PlaylistItem {
+            path: std::path::PathBuf::from(format!("/music/{n}.flac")),
+            album: Some("Album".into()),
+            track_number: Some(t),
+            cue: None,
+        };
+        let config = crate::config::Config::default();
+        let mut app = crate::tui::app::App::new_without_audio(&config);
+        app.playlist
+            .add_many_dedup(vec![mk("a", 1), mk("b", 2), mk("c", 3)]);
+        for (n, d) in [("a", 240.0), ("b", 300.0), ("c", 360.0)] {
+            app.metadata_cache.insert(
+                std::path::PathBuf::from(format!("/music/{n}.flac")),
+                tuneux_mediax::metadata::TrackMetadata {
+                    duration: Some(d),
+                    ..Default::default()
+                },
+            );
+        }
+        // 播放列表面板在界面下部；统计占面板底边框，行号随布局变化，
+        // 不写死坐标——在全缓冲里找含「共」且带框线的那一行。
+        let footer_line = |app: &mut crate::tui::app::App| -> String {
+            let backend = TestBackend::new(120, 40);
+            let mut terminal = Terminal::new(backend).expect("测试终端");
+            let config = crate::config::Config::default();
+            let rows = app.playlist.display_rows(tuneux_mediax::PlaylistView::Flat);
+            terminal
+                .draw(|frame| draw(frame, app, &config, &rows, std::time::Duration::ZERO))
+                .expect("绘制");
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                        .collect::<String>()
+                })
+                .find(|line| line.contains('└') && line.contains('共') && line.contains('首'))
+                .expect("缓冲中应有列表底边框统计行")
+        };
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+
+        let full = footer_line(&mut app);
+        let flat = squash(&full);
+        assert!(
+            flat.contains("共3首") && flat.contains("15:00"),
+            "实际：{full:?}"
+        );
+        // 靠右：统计文字出现在该行框线之后。
+        let pos = flat.find("共3首").expect("应有统计");
+        assert!(pos > 10, "统计应靠右，实际位置 {pos}：{full:?}");
+
+        // 去掉一首的时长：占位，且不是部分和。
+        app.metadata_cache
+            .remove(&std::path::PathBuf::from("/music/b.flac"));
+        let partial = squash(&footer_line(&mut app));
+        assert!(partial.contains("--:--"), "实际：{partial:?}");
+        assert!(
+            !partial.contains("10:00") && !partial.contains("15:00"),
+            "实际：{partial:?}"
+        );
+    }
+
+    /// 组头格式与完整性占位（三产品统一：▾ 专辑 - 歌手 (N首) (总时长)）。
+    ///
+    /// 回归真实缺陷：元数据缓存按需填充（光标选中才读盘），组头曾只汇总
+    /// 「已知部分」——时长随光标移动不断变大、歌手可能被少判。契约：
+    /// 组内任一曲目时长未读到即判不完整，时长显示 `--:--`、歌手留空。
+    #[test]
+    fn album_header_shows_placeholder_until_metadata_complete() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mk = |n: &str, t: u32| crate::playlist::PlaylistItem {
+            path: std::path::PathBuf::from(format!("/music/{n}.flac")),
+            album: Some("Album".into()),
+            track_number: Some(t),
+            cue: None,
+        };
+        // 分组视图由 display_rows 的参数决定；App 构造用默认配置即可。
+        let config = crate::config::Config::default();
+        let mut app = crate::tui::app::App::new_without_audio(&config);
+        app.playlist
+            .add_many_dedup(vec![mk("a", 1), mk("b", 2), mk("c", 3)]);
+
+        // 读齐：三首都有时长与歌手。
+        for (n, d) in [("a", 240.0), ("b", 300.0), ("c", 360.0)] {
+            app.metadata_cache.insert(
+                std::path::PathBuf::from(format!("/music/{n}.flac")),
+                tuneux_mediax::metadata::TrackMetadata {
+                    duration: Some(d),
+                    artist: Some("Someone".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let header_line = |app: &mut crate::tui::app::App| -> String {
+            let backend = TestBackend::new(120, 14);
+            let mut terminal = Terminal::new(backend).expect("测试终端");
+            let config = crate::config::Config::default();
+            let rows = app
+                .playlist
+                .display_rows(tuneux_mediax::PlaylistView::ByAlbum);
+            terminal
+                .draw(|frame| draw(frame, app, &config, &rows, std::time::Duration::ZERO))
+                .expect("绘制");
+            let buf = terminal.backend().buffer();
+            // 组头所在行随布局（面板开合 / 终端高度）变化，不写死坐标：
+            // 取整个缓冲里第一行含专辑名「Album」的文本。
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                        .collect::<String>()
+                })
+                .find(|line| line.contains("Album"))
+                .expect("缓冲中应有专辑组头行")
+        };
+        let complete = header_line(&mut app);
+        assert!(
+            complete.contains("Album - Someone (3") && complete.contains("(15:00)"),
+            "读齐应为完整格式，实际：{complete:?}"
+        );
+
+        // 去掉一首的元数据（模拟光标从未选中过它）：时长占位、歌手留空。
+        app.metadata_cache
+            .remove(&std::path::PathBuf::from("/music/b.flac"));
+        let partial = header_line(&mut app);
+        assert!(
+            partial.contains("--:--"),
+            "有时长未读到必须显示占位，而非部分和，实际：{partial:?}"
+        );
+        assert!(
+            !partial.contains("Someone"),
+            "未读齐时不得显示半截歌手结论，实际：{partial:?}"
+        );
+        // 关键：不得出现任何「部分和」样式的时间（如 10:00 = 240+360）。
+        assert!(
+            !partial.contains("(10:00)")
+                && !partial.contains("(4:00)")
+                && !partial.contains("(6:00)"),
+            "不得显示部分和，实际：{partial:?}"
+        );
+    }
+
     /// 歌词可见 + 频谱 Plugin 态：插件画面必须整区渲染（曾有 Plugin 落入
     /// 穷尽臂 `_ => {}`、工作区残留上一帧的缺口）。
     #[test]
@@ -1696,5 +1979,87 @@ mod tests {
             .draw(|f| super::draw(f, &mut app, &config, &[], std::time::Duration::ZERO))
             .expect("绘制");
         assert_eq!(app.filter_slot, first, "渲染每帧不得重复分配槽位");
+    }
+
+    /// 全屏频谱与 tuneux 的 `Full` 档同义：占满工作区的列表侧。
+    /// 左面板收起时频谱从工作区顶行起、占满整个工作区高度；浏览器可见时
+    /// 频谱只占右侧列表区；半屏则列表与频谱各占一半。
+    #[test]
+    fn full_spectrum_takes_over_list_area_like_tuneux() {
+        let config = Config::default();
+        let mut app = App::new_without_audio(&config);
+        let metrics = |panel: LeftPanel, mode: SpectrumMode| {
+            layout_metrics(
+                (100, 30),
+                mode,
+                LyricsMode::Hidden,
+                panel,
+                false,
+                SearchTarget::Playlist,
+                0.5,
+            )
+        };
+        let workspace_lines = |app: &mut App, panel: LeftPanel, mode: SpectrumMode| {
+            app.left_panel = panel;
+            app.spectrum_mode = mode;
+            app.lyrics_mode = LyricsMode::Hidden;
+            let backend = ratatui::backend::TestBackend::new(100, 30);
+            let mut terminal = ratatui::Terminal::new(backend).expect("建终端");
+            terminal
+                .draw(|f| super::draw(f, app, &config, &[], std::time::Duration::ZERO))
+                .expect("绘制");
+            let buf = terminal.backend().buffer();
+            let m = metrics(panel, mode);
+            let top = (m.menu_bar_h + m.now_playing_h) as usize;
+            (top..top + m.workspace_h as usize)
+                .map(|y| {
+                    let row = u16::try_from(y).expect("行号在 u16 范围内");
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, row)].symbol().chars().next().unwrap_or(' '))
+                        .collect::<String>()
+                })
+                // 标题里的汉字之间会补空格对齐终端格宽，比对前去掉空白。
+                .map(|line| line.split_whitespace().collect::<String>())
+                .collect::<Vec<_>>()
+        };
+
+        // 左面板收起：不给播放列表留高度，频谱占满工作区，标题在顶行。
+        let m = metrics(LeftPanel::Hidden, SpectrumMode::Full);
+        assert_eq!(m.playlist_panel_h, 0, "全屏时不给播放列表留高度");
+        assert_eq!(m.spectrum_panel_h, m.workspace_h, "频谱应占满工作区高度");
+        let lines = workspace_lines(&mut app, LeftPanel::Hidden, SpectrumMode::Full);
+        assert_eq!(lines.len(), m.workspace_h as usize);
+        assert!(
+            lines[0].contains("频谱"),
+            "工作区顶行应是频谱外框：{:?}",
+            lines[0]
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("播放列表")),
+            "全屏时工作区不应出现播放列表：{lines:?}"
+        );
+
+        // 浏览器可见：频谱只占右侧列表区，顶行左侧仍是浏览器外框。
+        let m = metrics(LeftPanel::Browser, SpectrumMode::Full);
+        assert_eq!(m.browser_visible_h, m.workspace_h as usize - 2);
+        assert_eq!(m.spectrum_panel_h, m.workspace_h);
+        let lines = workspace_lines(&mut app, LeftPanel::Browser, SpectrumMode::Full);
+        let title_x = lines[0].find("频谱").expect("频谱外框应在工作区顶行");
+        assert!(
+            title_x > 10,
+            "浏览器可见时频谱应从右侧列表区起：{:?}",
+            lines[0]
+        );
+
+        // 对照：半屏列表与频谱各占一半，工作区顶行是播放列表。
+        let m = metrics(LeftPanel::Hidden, SpectrumMode::Half);
+        assert_eq!(m.playlist_panel_h, m.workspace_h / 2);
+        assert_eq!(m.spectrum_panel_h, m.workspace_h - m.workspace_h / 2);
+        let lines = workspace_lines(&mut app, LeftPanel::Hidden, SpectrumMode::Half);
+        assert!(
+            lines[0].contains("播放列表"),
+            "半屏时工作区顶行应是播放列表：{:?}",
+            lines[0]
+        );
     }
 }

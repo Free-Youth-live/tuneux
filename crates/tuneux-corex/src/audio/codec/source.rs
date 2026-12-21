@@ -8,19 +8,19 @@
 //! ## 可重复打开（核心契约）
 //!
 //! 解码链会多次打开同一音源（采样率探测 → 后端打开 → 元数据探测），
-//! 因此 [`MediaSource::open`] 必须可多次调用：每次返回一个**独立的、
-//! 从头开始**的新读取器，源本身不被消费。Path 态每次重新 `File::open`；
-//! Memory 态每次克隆字节构造新游标；Fd 态经 `try_clone_to_owned` 复制
-//! 描述符并把偏移重置到流首（复制出的描述符与原描述符共享偏移，
-//! 不重置则第二次打开会从流中间读起）。
+//! 因此 [`MediaSource::open`] 必须可多次调用，且每次从流首读取，源本身不被
+//! 消费。Path 态每次重新 `File::open`；Memory 态每次克隆字节构造新游标；
+//! Fd 态经 `try_clone_to_owned` 复制描述符并把共享偏移重置到流首。
+//! **Fd 副本共享 open file description，不保证并发读取器偏移互不影响；调用方
+//! 必须串行使用各次 open 返回的读取器。**
 //!
 //! ## Fd 所有权契约（零 unsafe）
 //!
 //! Fd 态持有 `Arc<OwnedFd>`——Rust 侧**拥有**交入的描述符。调用方
 //! （移动端原生壳）须先 dup 出副本、把副本交入本抽象，原生侧保留原
-//! fd：本抽象的任何操作（含 drop）只关闭自己持有的副本，绝不触碰
-//! 原生侧的原 fd。RawFd → OwnedFd 的转换（唯一需要 unsafe 的环节）
-//! 隔离在 FFI 边界层完成，本 crate 主体保持零 unsafe。
+//! fd：本抽象的 drop 只关闭自己持有的副本，不关闭原生侧原 fd；所有权与
+//! 共享文件偏移是两套语义，seek 对共享偏移的影响见上节。RawFd → OwnedFd
+//! 的转换（唯一需要 unsafe 的环节）隔离在 FFI 边界层完成，本 crate 主体保持零 unsafe。
 //!
 //! ## 编码判定口径
 //!
@@ -48,7 +48,7 @@ impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
 ///
 /// 可克隆：克隆只复制「源的描述」（路径、描述符编号、共享字节），
 /// 不复制底层句柄——每次 [`MediaSource::open`] 才产生真实读取器。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum MediaSource {
     /// 文件系统路径（桌面存量形态，行为与旧 `&Path` 链路完全一致）。
     Path(PathBuf),
@@ -72,6 +72,22 @@ pub enum MediaSource {
         /// 名义文件名（供扩展名判定，如 `song.flac`）。
         hint: String,
     },
+}
+
+impl std::fmt::Debug for MediaSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => write!(formatter, "Path({path:?})"),
+            #[cfg(unix)]
+            Self::Fd { hint, .. } => write!(formatter, "Fd {{ hint: {hint:?} }}"),
+            Self::Memory { data, hint } => write!(
+                formatter,
+                "Memory {{ bytes: {}, hint: {:?} }}",
+                data.len(),
+                hint
+            ),
+        }
+    }
 }
 
 impl MediaSource {
@@ -132,10 +148,10 @@ impl MediaSource {
         self.name_path().extension().and_then(|e| e.to_str())
     }
 
-    /// 打开一个**独立的、从头开始**的读取器（可多次调用，见模块文档）。
+    /// 打开一个从流首读取的新读取器（可多次调用，见模块文档）。
     ///
     /// 每次调用返回新读取器：Path 重新打开文件；Memory 克隆字节构造
-    /// 新游标；Fd 复制描述符并重置偏移到流首。源本身不被消费。
+    /// 新游标；Fd 复制描述符并重置共享偏移到流首，读取器必须串行使用。
     pub fn open(&self) -> io::Result<Box<dyn ReadSeek>> {
         match self {
             Self::Path(p) => Ok(Box::new(std::fs::File::open(p)?)),
@@ -160,6 +176,25 @@ impl MediaSource {
                 // 这是「可重复打开」契约在内存态的实现。
                 Ok(Box::new(io::Cursor::new(data.as_ref().clone())))
             }
+        }
+    }
+
+    /// 打开或复制一个由调用方独占拥有的文件描述符，并把偏移归零。
+    /// Path 会打开新文件，Fd 只复制自身持有的描述符；Memory 无描述符可取。
+    #[cfg(unix)]
+    pub fn open_owned_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+        match self {
+            Self::Path(path) => Ok(std::fs::File::open(path)?.into()),
+            Self::Fd { fd, .. } => {
+                use std::os::fd::AsFd;
+                let mut file = std::fs::File::from(fd.as_fd().try_clone_to_owned()?);
+                file.seek(SeekFrom::Start(0))?;
+                Ok(file.into())
+            }
+            Self::Memory { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "内存音源没有文件描述符",
+            )),
         }
     }
 
@@ -285,6 +320,18 @@ mod tests {
         // 无扩展名 / 空 hint：None / 空串，不 panic。
         assert_eq!(MediaSource::from_path("/tmp/noext").extension(), None);
         assert_eq!(MediaSource::from_memory(vec![], "").hint(), "");
+    }
+
+    #[test]
+    fn debug_redacts_memory_audio_bytes() {
+        let source = MediaSource::from_memory(vec![0xAA, 0xBB, 0xCC], "secret.flac");
+        let text = format!("{source:?}");
+        assert!(text.contains("bytes: 3"), "只保留长度：{text}");
+        assert!(text.contains("secret.flac"));
+        assert!(
+            !text.contains("170") && !text.contains("187"),
+            "不得输出音频字节：{text}"
+        );
     }
 
     /// Path 态扩展名口径与旧 &Path 完全一致（含多点文件名）。

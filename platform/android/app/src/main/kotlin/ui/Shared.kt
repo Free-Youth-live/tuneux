@@ -30,6 +30,7 @@ import tuneux.android.stage0.EffectsStore
 import tuneux.android.stage0.EngineHolder
 import tuneux.android.stage0.FavoritesStore
 import tuneux.android.stage0.LibraryStore
+import tuneux.android.stage0.MediaNames
 import tuneux.android.stage0.NowPlayingAssets
 import tuneux.android.stage0.NowPlayingStore
 import tuneux.android.stage0.PlaylistState
@@ -37,23 +38,33 @@ import tuneux.android.stage0.PlaylistStore
 import tuneux.android.stage0.SettingsStore
 import uniffi.tuneux_ffilayerx.TrackMetadata
 
-/// 解析 lrc 行：`[mm:ss.xx]文本` → (秒, 文本)；无时间戳行按 0 处理。
+/// 解析 LRC 行首连续时间戳；元数据标签不显示，无时间戳正文按 0 处理。
 fun rememberLyricLines(text: String): List<Pair<Double, String>> {
-    return text.lines().mapNotNull { raw ->
+    val stamps = Regex("""\[(\d+):(\d+(?:\.\d+)?)\]""")
+    val prefix = Regex("""^((?:\[\d+:\d+(?:\.\d+)?\])+)(.*)$""")
+    val metadata = Regex("""^\[(ar|ti|al|by|offset|re|ve|length):.*]$""", RegexOption.IGNORE_CASE)
+    return text.lines().flatMap { raw ->
         val line = raw.trim()
-        if (line.isEmpty()) return@mapNotNull null
-        val match = Regex("""\[(\d+):(\d+(?:\.\d+)?)\](.*)""").find(line)
-        if (match != null) {
-            val (m, s, t) = match.destructured
-            val secs = m.toDouble() * 60 + s.toDouble()
-            Pair(secs, t.trim())
+        if (line.isEmpty() || metadata.matches(line)) return@flatMap emptyList()
+        val match = prefix.find(line)
+        if (match == null) {
+            listOf(Pair(0.0, line))
         } else {
-            Pair(0.0, line)
+            val (tagText, lyric) = match.destructured
+            val content = lyric.trim()
+            if (content.isEmpty()) {
+                emptyList()
+            } else {
+                stamps.findAll(tagText).map { stamp ->
+                    val (minutes, seconds) = stamp.destructured
+                    Pair(minutes.toDouble() * 60 + seconds.toDouble(), content)
+                }.toList()
+            }
         }
-    }
+    }.sortedBy { it.first }
 }
 
-/// 显示标题：优先元数据标题（ID3 / 媒体库 TITLE），无则回退文件名；
+/// 显示标题：优先元数据标题（文件内部标签 / 媒体库 TITLE），为空才回退文件名（去扩展名）；
 /// 空标题文案由调用方按语言传入。
 fun displayTitle(
     path: String?,
@@ -62,7 +73,7 @@ fun displayTitle(
 ): String {
     if (path == null) return notPlayingLabel
     return metadata[path]?.title?.takeIf { it.isNotBlank() }
-        ?: path.substringAfterLast('/')
+        ?: MediaNames.baseName(EngineHolder.appContext, path)
 }
 
 fun formatTime(secs: Double): String {

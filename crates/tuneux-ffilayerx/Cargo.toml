@@ -20,8 +20,8 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 name = "tuneux_ffilayerx"
 
 [lints.rust]
-# FFI 边界 crate 例外：UniFFI 宏展开含 unsafe 导出符号；Android 初始化与
-# OHOS C ABI 的手写 unsafe 分别集中在 android.rs / ohos.rs，其余代码保持安全 Rust。
+# FFI 边界 crate 例外：UniFFI 宏展开含 unsafe 导出符号；Android 初始化、
+# Android/iOS FFmpeg C ABI 与 OHOS C ABI 分别集中在对应平台模块，其余代码保持安全 Rust。
 unsafe_code = "allow"
 
 [lints.clippy]

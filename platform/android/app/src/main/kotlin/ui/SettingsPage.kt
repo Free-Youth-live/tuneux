@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -109,6 +110,46 @@ fun SettingsPage(
             )
         }
 
+        // 已连接输出设备列表（AudioManager 实时枚举与热插拔监听）与系统音频输出设置入口。
+        var outputDevices by remember { mutableStateOf(queryOutputDevices(context, zh)) }
+        LaunchedEffect(zh) {
+            outputDevices = queryOutputDevices(context, zh)
+        }
+        DisposableEffect(context, zh) {
+            val manager = context.getSystemService(android.media.AudioManager::class.java)
+            val callback = object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                    outputDevices = queryOutputDevices(context, zh)
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                    outputDevices = queryOutputDevices(context, zh)
+                }
+            }
+            manager?.registerAudioDeviceCallback(callback, null)
+            onDispose { manager?.unregisterAudioDeviceCallback(callback) }
+        }
+        Text(
+            if (zh) "输出设备（由系统音频路由管理）" else "Output devices (managed by system audio routing)",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        if (outputDevices.isEmpty()) {
+            Text(
+                if (zh) "未检测到可用输出设备" else "No output devices detected",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            outputDevices.forEach { line ->
+                Text("• $line", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Button(
+            onClick = { openSystemAudioOutputSettings(context) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (zh) "系统音频输出设置" else "System audio output settings")
+        }
+
         Text(if (zh) "播放方式" else "Playback mode", style = MaterialTheme.typography.titleSmall)
         Text(if (zh) "随机与循环" else "Shuffle and repeat")
         var shuffle by androidx.compose.runtime.remember {
@@ -177,7 +218,7 @@ fun SettingsPage(
         val drawMode by SettingsStore.drawModeFlow.collectAsState()
         Button(
             onClick = {
-                val styles = listOf("matrix", "blocks", "ascii")
+                val styles = listOf("matrix", "blocks", "ascii", "hanzi")
                 SettingsStore.setBarStyle(context, styles[(styles.indexOf(barStyle) + 1) % styles.size])
             },
             modifier = Modifier.fillMaxWidth(),
@@ -206,6 +247,40 @@ fun SettingsPage(
             onClick = onOpenEffects,
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (zh) "均衡器 / 压缩器" else "Equalizer / Compressor") }
+
+        Text(if (zh) "关于与许可" else "About and licenses", style = MaterialTheme.typography.titleSmall)
+        var ffmpegLicense by remember { mutableStateOf<String?>(null) }
+        Button(
+            onClick = {
+                ffmpegLicense = runCatching {
+                    fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
+                    listOf(
+                        "ffmpeg/NOTICE.txt",
+                        "ffmpeg/VERSIONS.txt",
+                        "ffmpeg/licenses/COPYING.LGPLv2.1",
+                        "ffmpeg/licenses/COPYING.GPLv2",
+                    )
+                        .joinToString("\n\n") { asset(it) }
+                }.getOrElse { it.message ?: "FFmpeg license unavailable" }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (zh) "FFmpeg 开源许可（LGPL）" else "FFmpeg open-source license (LGPL)") }
+        ffmpegLicense?.let { text ->
+            AlertDialog(
+                onDismissRequest = { ffmpegLicense = null },
+                confirmButton = {
+                    TextButton(onClick = { ffmpegLicense = null }) {
+                        Text(if (zh) "关闭" else "Close")
+                    }
+                },
+                title = { Text(if (zh) "FFmpeg 开源许可" else "FFmpeg open-source license") },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(text, style = MaterialTheme.typography.bodySmall)
+                    }
+                },
+            )
+        }
 
         Text(if (zh) "开发者" else "Developer", style = MaterialTheme.typography.titleSmall)
         Button(onClick = onOpenTree, modifier = Modifier.fillMaxWidth()) {
@@ -239,4 +314,53 @@ fun SettingsPage(
     }
 }
 
-// 音效面板（EQ 十段 / 压缩器五参数，直写 corex 槽位）。
+private fun queryOutputDevices(context: android.content.Context, zh: Boolean): List<String> {
+    val manager = context.getSystemService(android.media.AudioManager::class.java) ?: return emptyList()
+    val devices = manager.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+    return devices.mapNotNull { info ->
+        val kind = outputDeviceKind(info.type, zh) ?: return@mapNotNull null
+        val name = info.productName?.toString()?.trim().orEmpty()
+        val rates = info.sampleRates
+            .filter { it > 0 }
+            .sorted()
+            .takeLast(3)
+            .joinToString("/") { "${it / 1000}k" }
+        buildString {
+            append(kind)
+            if (name.isNotEmpty()) append(" · ").append(name)
+            if (rates.isNotEmpty()) append(" (").append(rates).append(" Hz)")
+        }
+    }.distinct()
+}
+
+private fun outputDeviceKind(type: Int, zh: Boolean): String? = when (type) {
+    android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> if (zh) "内置扬声器" else "Built-in speaker"
+    android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> if (zh) "有线耳麦" else "Wired headset"
+    android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> if (zh) "有线耳机" else "Wired headphones"
+    android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> if (zh) "蓝牙音频 (A2DP)" else "Bluetooth A2DP"
+    android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> if (zh) "USB 音频设备" else "USB audio device"
+    android.media.AudioDeviceInfo.TYPE_USB_ACCESSORY -> if (zh) "USB 音频配件" else "USB accessory"
+    android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> if (zh) "USB 耳机" else "USB headset"
+    android.media.AudioDeviceInfo.TYPE_HDMI,
+    android.media.AudioDeviceInfo.TYPE_HDMI_ARC,
+    -> if (zh) "HDMI 输出" else "HDMI output"
+    android.media.AudioDeviceInfo.TYPE_LINE_ANALOG,
+    android.media.AudioDeviceInfo.TYPE_LINE_DIGITAL,
+    android.media.AudioDeviceInfo.TYPE_AUX_LINE,
+    -> if (zh) "线路输出" else "Line output"
+    android.media.AudioDeviceInfo.TYPE_HEARING_AID -> if (zh) "助听设备" else "Hearing aid"
+    else -> if (android.os.Build.VERSION.SDK_INT >= 31 &&
+        (type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER)
+    ) {
+        if (zh) "低功耗蓝牙音频" else "BLE Audio"
+    } else {
+        null
+    }
+}
+
+private fun openSystemAudioOutputSettings(context: android.content.Context) {
+    val intent = android.content.Intent(android.provider.Settings.ACTION_SOUND_SETTINGS)
+        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+}

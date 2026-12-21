@@ -36,3 +36,6 @@ docs/
 /platform/harmony/oh_modules/
 /platform/harmony/node_modules/
 *.hap
+
+# —— iOS FFmpeg XCFramework（由 build-ffmpeg.sh 重建）——
+/platform/ios/Frameworks/

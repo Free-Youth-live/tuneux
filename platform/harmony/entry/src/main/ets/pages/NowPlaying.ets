@@ -25,12 +25,17 @@ export struct NowPlayingPage {
   @State progressWidth: string = '0%';
   @State statusText: string = '';
   @State detailText: string = '';
+  @State coverUri: string = '';
   @State hasError: boolean = false;
   @State canPause: boolean = false;
   @State canResume: boolean = false;
   @State canStop: boolean = false;
   @State barHeight: number = 3;
   @State fullRadius: number = 2;
+  @State title: string = '';
+  @State artist: string = '';
+  @State album: string = '';
+  @State trackNumber: number = 0;
 
   aboutToAppear(): void {
     this.player.onChange = (): void => {
@@ -49,6 +54,11 @@ export struct NowPlayingPage {
     this.progressWidth = `${progressPercent(this.player)}%`;
     this.statusText = this.player.statusText;
     this.detailText = this.player.detailText;
+    this.coverUri = this.player.coverUri;
+    this.title = this.player.title;
+    this.artist = this.player.artist;
+    this.album = this.player.album;
+    this.trackNumber = this.player.trackNumber;
     this.hasError = this.player.error.length > 0;
     this.canPause = snap !== null && snap.playing;
     this.canResume = this.player.path.length > 0 && (snap === null || !snap.playing || snap.atEof);
@@ -57,14 +67,42 @@ export struct NowPlayingPage {
 
   build() {
     Column({ space: 16 }) {
-      // 封面位：引擎暂不提供封面，先以曲名区占位并如实标注。
+      if (this.coverUri.length > 0) {
+        Image(this.coverUri)
+          .width('100%')
+          .height(220)
+          .objectFit(ImageFit.Contain)
+          .backgroundColor(Theme.bg)
+          .onError(() => {
+            this.player.advanceCoverCandidate();
+          })
+      }
+      // 无封面时保留曲名区；内嵌封面桥尚未接入。
       Column({ space: 6 }) {
-        Text(this.player.path.length > 0 ? fileName(this.player.path) : '未选择曲目')
+        Text(this.title.length > 0
+          ? this.title
+          : (this.player.path.length > 0 ? fileName(this.player.path) : '未选择曲目'))
           .fontSize(numAt(this.bp, NOW_TITLE_SIZE))
           .fontWeight(FontWeight.Bold)
           .fontColor(Theme.text)
           .maxLines(2)
           .textOverflow(ELLIPSIS)
+        // 艺人 / 专辑 / 曲号只来自文件内部标签，缺失时不显示，不以文件名或目录名顶替。
+        if (this.artist.length > 0) {
+          Text(this.artist)
+            .fontSize(14)
+            .fontColor(Theme.text)
+        }
+        if (this.album.length > 0) {
+          Text(this.album)
+            .fontSize(13)
+            .fontColor(Theme.textDim)
+        }
+        if (this.trackNumber > 0) {
+          Text(`曲目 ${this.trackNumber}`)
+            .fontSize(12)
+            .fontColor(Theme.textDim)
+        }
         Text(this.statusText)
           .fontSize(14)
           .fontColor(this.hasError ? Theme.danger : Theme.textDim)

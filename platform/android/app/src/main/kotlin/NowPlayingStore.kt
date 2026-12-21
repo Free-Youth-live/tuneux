@@ -1,4 +1,4 @@
-// 正在播放页的封面与歌词装载（后台线程，路径与 SAF 双通）。
+// 正在播放页的封面与歌词装载（有界后台线程池，路径、SAF 与 MediaStore 多通）。
 package tuneux.android.stage0
 
 import android.graphics.BitmapFactory
@@ -17,68 +17,52 @@ data class NowPlayingAssets(
 object NowPlayingStore {
     val assets = MutableStateFlow(NowPlayingAssets(null, null))
 
+    private val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+
     @Volatile
     private var current: String? = null
 
-    /// 同名 .lrc 伴生文件：content:// 条目无法拼接 URI（历史缺陷：拼出的
-    /// 兄弟 URI 不存在）。SAF 文档条目用 DocumentFile 兄弟查找；MediaStore
-    /// 条目按「同 RELATIVE_PATH + 同名 .lrc」反查索引（未被系统索引的
-    /// .lrc 查不到，属系统扫描范畴，静默回落内嵌歌词）。
+    @Volatile
+    private var generation = 0L
+
+    private fun decodeCover(bytes: ByteArray): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 2048 && bounds.outHeight / (sample * 2) >= 2048) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }
+
+    /// 同名 .lrc 伴生文件。CUE 分轨用其真实音频文件定位伴生歌词，而不是分轨伪 URI；
+    /// SAF 文档条目用 DocumentFile 兄弟查找；MediaStore 条目先按「同 RELATIVE_PATH +
+    /// 同名 .lrc」反查索引，索引里看不到时改走用户已授权的 SAF 目录树；都找不到则回落内嵌歌词。
     private fun readCompanionLrc(item: String): String? {
         val context = EngineHolder.appContext ?: return null
-        // SAF 树内文档：兄弟文档查找（不依赖 URI 字符串拼接）。
-        val doc = runCatching {
-            androidx.documentfile.provider.DocumentFile.fromSingleUri(
-                context,
-                android.net.Uri.parse(item),
-            )
-        }.getOrNull()
-        if (doc != null && item.startsWith("content://com.android.externalstorage")) {
-            val name = doc.name ?: return null
-            if (!name.contains('.')) return null
-            // 兄弟查找统一走 CueLoader.sibling（DocumentsContract 按 tree+文档 ID
-            // 构造；SingleDocumentFile.parentFile 恒为 null，历史写法必然失败）。
-            val lrcUri = CueLoader.sibling(item, name.substringBeforeLast('.', name) + ".lrc")
+        // CUE 分轨：用分轨对应的真实音频条目（本地路径 / SAF / MediaStore）找伴生文件。
+        val audioItem = CueLoader.parseEntry(item)?.audio ?: item
+        val name = MediaNames.fromItem(context, audioItem)
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0) return null
+        val lrcName = name.substring(0, dot) + ".lrc"
+        // SAF 树内文档：兄弟文档查找（DocumentsContract 按 tree + 文档 ID 构造，
+        // 不依赖 URI 字符串拼接；SingleDocumentFile.parentFile 恒为 null）。
+        if (audioItem.startsWith("content://com.android.externalstorage")) {
+            val lrcUri = CueLoader.sibling(audioItem, lrcName)
             if (lrcUri != null) return CueLoader.readText(lrcUri)
         }
-        // MediaStore 条目：按索引反查兄弟 .lrc。
-        if (item.startsWith("content://media/")) {
-            val id = item.substringAfterLast('/')
-            val pair = runCatching {
-                context.contentResolver.query(
-                    android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    arrayOf(
-                        android.provider.MediaStore.Audio.Media.RELATIVE_PATH,
-                        android.provider.MediaStore.Audio.Media.DISPLAY_NAME,
-                    ),
-                    android.provider.MediaStore.Audio.Media._ID + "=?",
-                    arrayOf(id),
-                    null,
-                )?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
-                }
-            }.getOrNull()
-            if (pair != null && pair.second != null) {
-                val lrcName = pair.second.substringBeforeLast('.', pair.second) + ".lrc"
-                val lrcUri = runCatching {
-                    context.contentResolver.query(
-                        android.provider.MediaStore.Files.getContentUri("external"),
-                        arrayOf(android.provider.MediaStore.Files.FileColumns._ID),
-                        android.provider.MediaStore.Files.FileColumns.RELATIVE_PATH + "=? AND " +
-                            android.provider.MediaStore.Files.FileColumns.DISPLAY_NAME + "=?",
-                        arrayOf(pair.first, lrcName),
-                        null,
-                    )?.use { c ->
-                        if (c.moveToFirst()) {
-                            android.provider.MediaStore.Files.getContentUri("external").toString() +
-                                "/" + c.getLong(0)
-                        } else {
-                            null
-                        }
-                    }
-                }.getOrNull()
-                if (lrcUri != null) return CueLoader.readText(lrcUri)
-            }
+        // 本地路径：同目录同名 .lrc 直接按 File API 读取。
+        if (!audioItem.startsWith("content://")) {
+            val lrcPath = CueLoader.sibling(audioItem, lrcName) ?: return null
+            return CueLoader.readText(lrcPath)
+        }
+        // MediaStore 条目：直查看不到非音频行时改走用户已授权的 SAF 目录树。
+        if (audioItem.startsWith("content://media/")) {
+            CueLoader.mediaStoreSibling(context, audioItem, lrcName)
+                ?.let { return CueLoader.readText(it) }
         }
         return null
     }
@@ -87,43 +71,49 @@ object NowPlayingStore {
     fun load(item: String) {
         if (current == item) return
         current = item
+        generation += 1
+        val ticket = generation
         assets.value = NowPlayingAssets(null, null)
-        Thread {
+        executor.execute {
+            if (ticket != generation) return@execute
+            val coverItem = CueLoader.parseEntry(item)?.audio ?: item
             val cover = runCatching {
-                val data = if (item.startsWith("content://")) {
+                val data = if (coverItem.startsWith("content://")) {
                     val context = EngineHolder.appContext
                     val pfd = context?.contentResolver?.openFileDescriptor(
-                        android.net.Uri.parse(item),
+                        android.net.Uri.parse(coverItem),
                         "r",
                     )
-                    pfd?.detachFd()?.let { fd -> probeCoverFd(fd, LibraryStore.displayNames.value[item] ?: item.substringAfterLast('/')) }
-                } else {
-                    probeCover(item)
-                }
-                data?.let { BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size) }
-            }.getOrNull()
-            val lyrics = runCatching {
-                if (item.startsWith("content://")) {
-                    // 与桌面一致：有效外挂 .lrc 优先，内嵌歌词兜底。
-                    val external = readCompanionLrc(item)
-                    if (external != null) {
-                        external
-                    } else {
-                        val context = EngineHolder.appContext
-                        val pfd = context?.contentResolver?.openFileDescriptor(
-                            android.net.Uri.parse(item),
-                            "r",
-                        )
-                        pfd?.detachFd()?.let { fd -> probeLyricsFd(fd, LibraryStore.displayNames.value[item] ?: item.substringAfterLast('/')) }
+                    pfd?.detachFd()?.let { fd ->
+                        probeCoverFd(fd, MediaNames.fromItem(EngineHolder.appContext, coverItem))
                     }
                 } else {
-                    probeLyrics(item)
+                    probeCover(coverItem)
+                }
+                data?.let { decodeCover(it.bytes) }
+            }.getOrNull() ?: FolderCover.read(coverItem, ::decodeCover)
+            if (ticket != generation) return@execute
+            val lyrics = runCatching {
+                // 与桌面一致：有效外挂 .lrc 优先，真实音频的内嵌歌词兜底。
+                readCompanionLrc(item)?.takeIf { it.isNotBlank() } ?: run {
+                    val audioItem = CueLoader.parseEntry(item)?.audio ?: item
+                    if (audioItem.startsWith("content://")) {
+                        val context = EngineHolder.appContext
+                        val pfd = context?.contentResolver?.openFileDescriptor(
+                            android.net.Uri.parse(audioItem),
+                            "r",
+                        )
+                        pfd?.detachFd()?.let { fd ->
+                            probeLyricsFd(fd, MediaNames.fromItem(EngineHolder.appContext, audioItem))
+                        }
+                    } else {
+                        probeLyrics(audioItem)
+                    }
                 }
             }.getOrNull()
-            // 过期结果丢弃：慢曲 A 的结果不得覆盖快曲 B（历史竞态：
-            // 换曲后旧线程后完成会覆盖新曲封面/歌词）。
-            if (current != item) return@Thread
+            // 世代号同时防止 A→B 与 A→B→A 的过期任务覆盖最新资源。
+            if (ticket != generation) return@execute
             assets.value = NowPlayingAssets(cover, lyrics)
-        }.start()
+        }
     }
 }

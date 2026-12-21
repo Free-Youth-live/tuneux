@@ -424,6 +424,15 @@ impl FsBrowser {
         }
     }
 
+    /// 调整滚动偏移使选中项尽量保持在可视窗口中间，首尾不留多余空白。
+    pub fn center_on_selected(&mut self, visible: usize) {
+        if self.entries.is_empty() || visible == 0 {
+            return;
+        }
+        let max_scroll = self.entries.len().saturating_sub(visible);
+        self.scroll = self.selected.saturating_sub(visible / 2).min(max_scroll);
+    }
+
     /// 收集指定目录（递归）下的全部普通文件路径。
     ///
     /// 用于"把整个目录加入播放列表"。带符号链接环防护。
@@ -928,6 +937,27 @@ mod tests {
         br.selected = 1;
         br.ensure_visible(3);
         assert_eq!(br.scroll(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn center_on_selected_keeps_item_centered_with_clamped_edges() {
+        let tmp = std::env::temp_dir().join("tuneux_commonx_browser_center_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        for i in 0..20 {
+            fs::File::create(tmp.join(format!("{i:02}.mp3"))).unwrap();
+        }
+        let mut br = FsBrowser::open(&tmp, cfg());
+        br.selected = 0;
+        br.center_on_selected(10);
+        assert_eq!(br.scroll(), 0, "顶部前半窗不留白");
+        br.selected = 10;
+        br.center_on_selected(10);
+        assert_eq!(br.scroll(), 5, "中段应居中在第 5 行");
+        br.selected = 19;
+        br.center_on_selected(10);
+        assert_eq!(br.scroll(), 10, "底部后半窗贴底不留白");
         let _ = fs::remove_dir_all(&tmp);
     }
 

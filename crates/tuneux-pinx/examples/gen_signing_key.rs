@@ -132,7 +132,7 @@ fn load_or_generate_seed(path: &std::path::Path) -> [u8; 32] {
     s
 }
 
-/// 给单个插件签名：sig = sign(种子, 插件 id ‖ wasm 字节)（防掉包，见 verify::classify）。
+/// 给单个插件签名：sig = sign(种子, v3 签名消息)，消息由 verify::signed_message 统一编码。
 fn sign_plugin(signing: &SigningKey, name: &str, id: &str) {
     let wasm_path = format!("{}/../../plugins/{name}.wasm", env!("CARGO_MANIFEST_DIR"));
     let sig_path = format!("{}/../../plugins/{name}.sig", env!("CARGO_MANIFEST_DIR"));
@@ -141,19 +141,16 @@ fn sign_plugin(signing: &SigningKey, name: &str, id: &str) {
         env!("CARGO_MANIFEST_DIR")
     );
     let wasm = std::fs::read(&wasm_path).expect("读 wasm 失败");
-    // v2 签名格式：id ‖ manifest ‖ wasm（能力清单纳入签名面）。
+    // v3 签名格式：域 + 各段长度 + id + manifest + wasm，与验签共用编码。
     // manifest 读不到即报错退出：用空字节继续会产出必然验签失败的 .sig
     // 且打印"成功"——静默坏签比失败更糟。
     let manifest = std::fs::read(&manifest_path)
         .unwrap_or_else(|e| panic!("读 {name}.manifest 失败（{e}）：签名面不完整，拒绝继续"));
-    let mut message = Vec::with_capacity(id.len() + manifest.len() + wasm.len());
-    message.extend_from_slice(id.as_bytes());
-    message.extend_from_slice(&manifest);
-    message.extend_from_slice(&wasm);
+    let message = tuneux_pinx::signed_message(id, &manifest, &wasm);
     let sig = signing.sign(&message);
     std::fs::write(&sig_path, sig.to_bytes()).expect("写 .sig 失败");
     println!(
-        "签名 {name}.wasm + {name}.manifest -> {name}.sig（{} 字节，v2 格式）",
+        "签名 {name}.wasm + {name}.manifest -> {name}.sig（{} 字节，v3 格式）",
         sig.to_bytes().len()
     );
 }

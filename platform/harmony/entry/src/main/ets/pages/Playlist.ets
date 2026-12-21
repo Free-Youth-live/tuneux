@@ -9,6 +9,7 @@ export struct PlaylistPage {
   @Prop bp: Breakpoint;
   @ObjectLink player: PlayerModel;
   @State items: string[] = [];
+  @State titles: string[] = [];
   private syncTimer: number = -1;
 
   aboutToAppear(): void {
@@ -27,6 +28,7 @@ export struct PlaylistPage {
 
   private syncItems(): void {
     this.items = this.player.playlist;
+    this.titles = this.player.playlistTitles;
   }
 
   build() {
@@ -63,7 +65,9 @@ export struct PlaylistPage {
           ForEach(this.items, (item: string, index: number) => {
             ListItem() {
               Row({ space: 12 }) {
-                Text(`${index + 1}. ${fileName(item)}`)
+                Text(`${index + 1}. ${this.titles[index] !== undefined && this.titles[index].length > 0
+                  ? this.titles[index]
+                  : baseName(item)}`)
                   .fontSize(15)
                   .fontColor(index === this.player.currentIndex ? Theme.accent : Theme.text)
                   .maxLines(2)
@@ -101,4 +105,11 @@ export struct PlaylistPage {
 function fileName(path: string): string {
   const cut = path.lastIndexOf('/');
   return cut >= 0 ? path.substring(cut + 1) : path;
+}
+
+/** 尚未取得内部标签时的标题回退：文件名去扩展名（扩展名不超过 4 个字符才视为扩展名）。 */
+function baseName(path: string): string {
+  const name: string = fileName(path);
+  const dot: number = name.lastIndexOf('.');
+  return dot > 0 && dot >= name.length - 5 ? name.substring(0, dot) : name;
 }

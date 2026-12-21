@@ -1,4 +1,4 @@
-// Compose 多页面壳：媒体库 / 正在播放 / 队列 / 设置 / 音效 / 可视化。
+// Compose 多页面壳：媒体库 / 正在播放 / 队列 / 设置 / 音效 / 频谱。
 // 引擎由 PlaybackService 持有；Activity 只读 StateFlow，重建不影响播放。
 package tuneux.android.stage0
 
@@ -83,9 +83,8 @@ import java.io.File
 import tuneux.android.stage0.ui.*
 
 class MainActivity : ComponentActivity() {
-    /// 目录导入的音频扩展白名单（含 CUE；其余文件不进队列）。
-    /// 事实源：MediaTypes.AUDIO_EXTS（与跨产品约定的准入判据一致）。
-    private val AUDIO_EXTS = MediaTypes.AUDIO_EXTS
+    /// 目录导入接受音频与可取音轨的视频容器；其余文件不进队列。
+    private val PLAYABLE_EXTS = MediaTypes.PLAYABLE_EXTS
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -149,7 +148,7 @@ class MainActivity : ComponentActivity() {
     /// SAF 导入目的地：false = 媒体库（默认），true = 播放队列。
     private var importTargetQueue = false
 
-    /// 递归收集目录树内的音频文件（.cue 由导入端展开分轨）；深度上限防病态目录树。
+    /// 递归收集可播音源（.cue 由导入端展开分轨）；深度上限防病态目录树。
     private fun collectAudio(
         doc: androidx.documentfile.provider.DocumentFile,
         out: MutableList<String>,
@@ -161,13 +160,17 @@ class MainActivity : ComponentActivity() {
                 collectAudio(child, out, depth + 1)
             } else if (child.isFile) {
                 val ext = child.name?.substringAfterLast('.', "")?.lowercase() ?: ""
-                if (ext in AUDIO_EXTS) out.add(child.uri.toString())
+                if (ext in PLAYABLE_EXTS) out.add(child.uri.toString())
             }
         }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        android.util.Log.i(
+            "tuneux-engine",
+            "newIntent: hash=${intent.hasExtra("hash")} m3uImport=${intent.hasExtra("m3u_import")} m3uExport=${intent.hasExtra("m3u_export")}",
+        )
         // 验证钩子：--es hash <路径> 计算解码一致性指纹。
         intent.getStringExtra("hash")?.let { path ->
             Thread {
@@ -176,6 +179,24 @@ class MainActivity : ComponentActivity() {
                     "hash=${fp.hash} samples=${fp.samples} rate=${fp.sampleRate} ch=${fp.channels} dur=${fp.durationS}"
                 }
                 android.util.Log.i("tuneux-engine", "fingerprint: ${result.getOrNull() ?: "FAILED ${result.exceptionOrNull()}"}")
+            }.start()
+        }
+        intent.getStringExtra("m3u_import")?.let { item ->
+            Thread {
+                val result = runCatching { M3uStore.read(applicationContext, item) }
+                result.onSuccess { EngineHolder.replacePlaylist(it.items, applicationContext) }
+                android.util.Log.i(
+                    "tuneux-engine",
+                    "m3u import: items=${result.getOrNull()?.items?.size} skipped=${result.getOrNull()?.skipped} error=${result.exceptionOrNull()}",
+                )
+            }.start()
+        }
+        intent.getStringExtra("m3u_export")?.let { item ->
+            Thread {
+                val result = runCatching {
+                    M3uStore.write(applicationContext, item, EngineHolder.playlist.value)
+                }
+                android.util.Log.i("tuneux-engine", "m3u export: ok=${result.isSuccess} error=${result.exceptionOrNull()}")
             }.start()
         }
     }
@@ -207,6 +228,9 @@ class MainActivity : ComponentActivity() {
         SettingsStore.colorModeFlow.value = SettingsStore.colorMode(this)
         SettingsStore.barStyleFlow.value = SettingsStore.barStyle(this)
         SettingsStore.drawModeFlow.value = SettingsStore.drawMode(this)
+        SettingsStore.vuFaceFlow.value = SettingsStore.vuFace(this)
+        SettingsStore.meterReferenceDbFlow.value = SettingsStore.meterReferenceDb(this)
+        EffectsStore.load(this)
         setContent {
             // 终端原生配色：默认深色（对齐桌面深色终端的黑底白字观感），
             // 设置里可切浅色 / 跟随系统；其它主题后续批次移植。
@@ -243,7 +267,58 @@ class MainActivity : ComponentActivity() {
                     currentPath?.let { NowPlayingStore.load(it) }
                 }
 
+                // 平板 / 大折叠横屏布局之上的全屏页面（抽屉与菜单入口）；返回键先关页面。
+                var tabletOverlay by androidx.compose.runtime.remember {
+                    androidx.compose.runtime.mutableStateOf<String?>(null)
+                }
+                androidx.activity.compose.BackHandler(enabled = tabletOverlay != null) { tabletOverlay = null }
                 androidx.compose.foundation.layout.BoxWithConstraints {
+                    // 平板与大折叠横屏（`20261220_004` §四）：PC 同骨架布局；其余形态走下面的原有分支。
+                    if (isTabletLandscape(maxWidth.value, maxHeight.value)) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            TabletLayout(
+                                modifier = Modifier.fillMaxSize(),
+                                actions = TabletActions(
+                                    onOpenPlayer = { tabletOverlay = "player" },
+                                    onOpenBrowser = { tabletOverlay = "browser" },
+                                    onOpenSettings = { tabletOverlay = "settings" },
+                                    onOpenEffects = { tabletOverlay = "effects" },
+                                    onImportLibrary = {
+                                        importTargetQueue = false
+                                        openTree.launch(null)
+                                    },
+                                    onRescanLibrary = { rescanLibrary() },
+                                    onImportQueue = {
+                                        importTargetQueue = true
+                                        openTree.launch(null)
+                                    },
+                                ),
+                                overlayOpen = tabletOverlay != null,
+                            )
+                            tabletOverlay?.let { page ->
+                                TabletOverlay(
+                                    page = page,
+                                    onBack = { tabletOverlay = null },
+                                    title = displayTitle(currentPath, metadata, tr("未在播放", "Not playing")),
+                                    position = playPosition,
+                                    duration = snap?.durationS ?: 0.0,
+                                    playing = snap?.playing == true,
+                                    assets = assets,
+                                    lang = lang,
+                                    onLangChange = {
+                                        lang = it
+                                        SettingsStore.setLang(this@MainActivity, it)
+                                    },
+                                    sampleDir = sampleDir,
+                                    onOpenTree = {
+                                        importTargetQueue = false
+                                        openTree.launch(null)
+                                    },
+                                )
+                            }
+                        }
+                        return@BoxWithConstraints
+                    }
                     val expanded = maxWidth >= 840.dp
                     if (expanded) {
                         // Expanded（平板/折叠展开）：左侧导航轨 + 双栏（列表 + 正在播放）。
@@ -291,7 +366,7 @@ class MainActivity : ComponentActivity() {
                                             contentDescription = null,
                                         )
                                     },
-                                    label = { Text(if (lang == "zh") "可视化" else "Visual") },
+                                    label = { Text(if (lang == "zh") "频谱" else "Spectrum") },
                                 )
                                 // 设置固定压底：其余条目在上，中间留弹性空白。
                                 androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
@@ -317,6 +392,7 @@ class MainActivity : ComponentActivity() {
                                         openTree.launch(null)
                                     },
                                     onRescan = { rescanLibrary() },
+                                    onOpenQueue = { page = 2 },
                                 )
                                 1 -> NowPlayingPage(
                                     modifier = Modifier.weight(1f),
@@ -453,7 +529,7 @@ class MainActivity : ComponentActivity() {
                                                 contentDescription = null,
                                             )
                                         },
-                                        label = { Text(if (lang == "zh") "可视化" else "Visual") },
+                                        label = { Text(if (lang == "zh") "频谱" else "Spectrum") },
                                     )
                                     NavigationBarItem(
                                         selected = page == 3,
@@ -490,6 +566,7 @@ class MainActivity : ComponentActivity() {
                                         openTree.launch(null)
                                     },
                                     onRescan = { rescanLibrary() },
+                                    onOpenQueue = { page = 2 },
                                 )
                                 NowPlayingPage(
                                     modifier = Modifier.weight(1f),
@@ -511,6 +588,7 @@ class MainActivity : ComponentActivity() {
                                     openTree.launch(null)
                                 },
                                 onRescan = { rescanLibrary() },
+                                onOpenQueue = { page = 2 },
                             )
                         }
                         1 -> {
@@ -634,7 +712,7 @@ class MainActivity : ComponentActivity() {
                                             contentDescription = null,
                                         )
                                     },
-                                    label = { Text(if (lang == "zh") "可视化" else "Visual") },
+                                    label = { Text(if (lang == "zh") "频谱" else "Spectrum") },
                                 )
                                 // 设置固定压底：其余条目在上，中间留弹性空白。
                                 androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))

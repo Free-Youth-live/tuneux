@@ -50,7 +50,7 @@ use self::status::{draw_help_bar, draw_now_playing, draw_status_bar};
 
 // - 顶部条 6 行：当前曲信息（60%）+ 三桶能量（15%）+ 电平柱图（25%）；
 // - 主区填满：浏览器可见时左（config.browser_ratio 比例）+ 右列表/频谱；
-//   频谱模式通过 v 键循环：关 → 半屏（与列表分屏）→ 全屏（占满列表区）；
+//   频谱模式通过 v 键循环：关 → 半屏（与列表分屏）→ 全屏（占满列表区）→ 示波器 → 关；
 // - 状态条 4 行：进度/时间/音量/循环/错误信息；
 // - 帮助栏 3 行：按焦点动态显示快捷键。
 //
@@ -63,12 +63,8 @@ use self::status::{draw_help_bar, draw_now_playing, draw_status_bar};
 /// （[`tuneux_mediax::time::hms_parts`]）。状态栏与播放列表时长列共用，
 /// 与 fx 同口径（基础版原两份本地实现收敛为此一处）。
 pub(crate) fn fmt_time(secs: f64) -> String {
-    let (h, m, s) = tuneux_mediax::time::hms_parts((secs.max(0.0) + 0.5) as u64);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    // 取整与格式统一在 mediax（三产品同一实现）。
+    tuneux_mediax::time::fmt_clock(secs)
 }
 
 // 列宽辅助已收口 displayx（双 TUI 共用，防重复回潮）。
@@ -81,6 +77,7 @@ pub fn draw(
     dt: std::time::Duration,
 ) {
     let area = frame.area();
+    app.spectrum_tick = tuneux_displayx::spectrum_time_now();
 
     // 主题铺底：若主题指定底色/字色（磷光绿 = 黑底绿字），先整屏铺一层，
     // 后续未显式着色的文字（正文、列表行等）继承这套底色字色；显式着色的
@@ -124,7 +121,7 @@ pub fn draw(
     // —— 顶部条（左信息 + 右电平）——
     // 触发封面解码（_ 丢弃返回值，释放 &mut self 借用）；封面面板按需
     // 在各自分支取缩略图（ensure_cover_thumb，命中缓存不做逐帧 resize）。
-    let frame_tick = app.frame_tick;
+    let spectrum_tick = app.spectrum_tick;
     let _ = app.current_decoded_cover();
 
     draw_top_bar(
@@ -132,12 +129,10 @@ pub fn draw(
         vertical[0],
         &app.current_metadata,
         &app.engine,
-        frame_tick,
+        spectrum_tick,
         app.bar_style,
         &app.i18n,
     );
-    // 帧计数 +1，供电平/频谱的乱码字符用。
-    app.frame_tick = app.frame_tick.wrapping_add(1);
 
     // —— 主区：左侧面板（浏览器/封面，互斥）+ 列表（频谱按模式嵌入列表侧）——
     // 宽度百分比与搜索状态全部取自 metrics（单一真相源）：
@@ -270,7 +265,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     &app.spectrum_peaks,
                     dt,
                     app.bar_style,
@@ -281,7 +276,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     app.bar_style,
                     &app.i18n,
                 );
@@ -331,7 +326,7 @@ fn draw_playlist_or_spectrum(
                             frame,
                             left_split[1],
                             &app.engine,
-                            app.frame_tick,
+                            app.spectrum_tick,
                             &app.spectrum_peaks,
                             dt,
                             app.bar_style,
@@ -388,7 +383,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     split[1],
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     &app.spectrum_peaks,
                     dt,
                     app.bar_style,
@@ -400,7 +395,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     &app.spectrum_peaks,
                     dt,
                     app.bar_style,
@@ -412,7 +407,7 @@ fn draw_playlist_or_spectrum(
                     frame,
                     area,
                     &app.engine,
-                    app.frame_tick,
+                    app.spectrum_tick,
                     app.bar_style,
                     &app.i18n,
                 );
@@ -423,14 +418,13 @@ fn draw_playlist_or_spectrum(
 
 /// 顶部条：当前曲信息（60%）+ 三桶能量（15%）+ 电平（25%）。
 ///
-/// 参数全部按值传入（不是 &App），让调用方先算好 cover 再传入，
-/// 避免本函数和后续 `app.frame_tick += 1` 之间的可变借用冲突。
+/// 参数按切片与引用传入（不整体借用 `&App`），便于和主区绘制解耦。
 fn draw_top_bar(
     frame: &mut ratatui::Frame,
     area: Rect,
     metadata: &Option<tuneux_mediax::metadata::TrackMetadata>,
     engine: &Option<audio::Engine>,
-    frame_tick: u64,
+    spectrum_tick: u64,
     bar_style: tuneux_mediax::BarStyle,
     i18n: &tuneux_commonx::I18n,
 ) {
@@ -441,6 +435,6 @@ fn draw_top_bar(
     ])
     .split(area);
     draw_now_playing(frame, cols[0], metadata, engine, i18n);
-    draw_band_column(frame, cols[1], engine, frame_tick, bar_style, i18n);
-    draw_level_meter(frame, cols[2], engine, frame_tick, bar_style, i18n);
+    draw_band_column(frame, cols[1], engine, spectrum_tick, bar_style, i18n);
+    draw_level_meter(frame, cols[2], engine, spectrum_tick, bar_style, i18n);
 }

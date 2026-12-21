@@ -1,0 +1,32 @@
+FFmpeg 9.0.2 (LGPL-2.1-or-later; unmodified upstream source)
+Source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Source archive SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+Minimum iOS: 16.0
+Architectures: ios-arm64, ios-arm64-simulator
+FFmpeg source changes: none (changes.diff is empty)
+
+Slice: ios-arm64
+SDK: /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.3.sdk
+Minimum iOS: 16.0
+Configure: --enable-cross-compile --target-os=darwin --enable-shared --disable-static --enable-pic --disable-programs --disable-doc --disable-debug --disable-network --disable-autodetect --disable-x86asm --disable-avdevice --disable-avfilter --disable-swscale --disable-encoders --disable-muxers
+CC: xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=16.0
+CXX: xcrun -sdk iphoneos clang++ -arch arm64 -mios-version-min=16.0
+
+Slice: ios-arm64-simulator
+SDK: /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.3.sdk
+Minimum iOS: 16.0
+Configure: --enable-cross-compile --target-os=darwin --enable-shared --disable-static --enable-pic --disable-programs --disable-doc --disable-debug --disable-network --disable-autodetect --disable-x86asm --disable-avdevice --disable-avfilter --disable-swscale --disable-encoders --disable-muxers
+CC: xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=16.0
+CXX: xcrun -sdk iphonesimulator clang++ -arch arm64 -mios-simulator-version-min=16.0
+
+XCFramework SHA-256:
+8281e87421d462fa4bb4d9d5e1ea92b4855ce0e56c790d1dc1cd0ff2fdb57c71  libavformat.xcframework/ios-arm64/libavformat.framework/libavformat
+95ab2336ff1943f8de46959fe86d9937fb250d3ece36e6947267fa0e9ac3326f  libavformat.xcframework/ios-arm64-simulator/libavformat.framework/libavformat
+25660b660706dfc47900400d3e3b5d0d91043c9a6af69cc62865822dffe472de  libavcodec.xcframework/ios-arm64/libavcodec.framework/libavcodec
+cef98fff37c6f960f21c82a9d5208d2d0fb1161742d24d3210fcc8ec0250b866  libavcodec.xcframework/ios-arm64-simulator/libavcodec.framework/libavcodec
+5efc41505dcf9d1f8e9066268f31f47f105218e757dd71564becc21f8d58c3a0  libavutil.xcframework/ios-arm64/libavutil.framework/libavutil
+49a8036f9bcd52e28bb2905fca6a2b4eadc3b5215369992e89a7bbd7bb0cd21e  libavutil.xcframework/ios-arm64-simulator/libavutil.framework/libavutil
+03c947b635ee8c4431f858bc1d90b44cc2dadde3632a541b021a3daae6c7f6fb  libswresample.xcframework/ios-arm64/libswresample.framework/libswresample
+c2cdc842bc61f3089d3a2e9989a7a6bc0e7a966a08e324a8970a7960deb993b9  libswresample.xcframework/ios-arm64-simulator/libswresample.framework/libswresample
+e95f5e2639a412b5083e997f8814c1d17daf26970884cd3bb85936e4feda0b02  tuneux_ffmpeg_bridge.xcframework/ios-arm64/tuneux_ffmpeg_bridge.framework/tuneux_ffmpeg_bridge
+ffe3a1ee0a6606f0dcb00dd8560dd815a27a6bdfe98f866f484f22cbbfcb8809  tuneux_ffmpeg_bridge.xcframework/ios-arm64-simulator/tuneux_ffmpeg_bridge.framework/tuneux_ffmpeg_bridge

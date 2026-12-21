@@ -1,53 +1,33 @@
-//! # 播放列表（产品层：导航核心 + UI 呈现状态）
+//! # 播放列表（产品层：导航核心 + 视图状态）
 //!
-//! 播放导航核心（items/current/history/shuffle/显示序/next/prev/去重）已
-//! 下沉 `tuneux-mediax` 的 [`PlaylistCore`]；本模块保留 **UI 呈现状态**：
-//! 选中对象（`Selection`）、滚动偏移、显示视图、专辑折叠、显示行构造。
-//! 这些都是 ratatui 行渲染 / 面板焦点的产物，max 的 egui 另写。
+//! 播放导航核心（items / current / history / shuffle / 显示序 / next / prev / 去重）
+//! 已下沉 `tuneux-mediax` 的 [`PlaylistCore`]；本模块经 `Deref` 直接暴露它，
+//! 不再手写二十个转发方法（与基础版同构，默认视图与若干行为细节见各方法注释）。
+//!
+//! **视图状态**（选中对象、滚动偏移、显示视图、专辑折叠）按 009 对照表
+//!（2026-09-20 的口径）留在产品层——那是 ratatui 行渲染 / 面板焦点的产物，max
+//! 的 egui 另写。但**规则**不在产品层：显示行怎么构造、上 / 下移一格后该选中谁、
+//! 删掉一条后选中怎么变、搜索过滤出哪些条目，都是音频领域的导航规则，统一在
+//! `tuneux_mediax::playlist_view`（两端与 max 共用一份）；滚动偏移的算术在
+//! `tuneux_commonx::list_scroll`。本模块只持有状态、调用规则、写回结果。
 //!
 //! ## 排序 vs 显示序
 //!
-//! `items` 按**插入序**存储（播放序），`display_order()` 返回**显示序**
-//! （按专辑-曲序排序的 indices，专为 TUI 渲染）。导航（next/prev）与
-//! 显示行（display_rows/visible_rows）均以显示序为基准。
+//! `items` 按**插入序**存储——这是索引基准（`current` / `history` / 持久化都用它），
+//! 不是播放序。顺序播放走 `display_order()`（按专辑、曲号、路径排序），平铺与
+//! 分组视图用同一个顺序。
 
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 
-use tuneux_mediax::{PlaylistCore, PlaylistView, RepeatMode};
+use tuneux_mediax::playlist_view as rules;
+use tuneux_mediax::PlaylistCore;
 
 // 播放列表条目 / CUE 分轨引用 / 导航结果 / 分轨区间钳制：领域类型在 mediax。
 pub use tuneux_mediax::{clamp_seek_to_cue, CueRef, NavOutcome, PlaylistItem};
-
-/// 播放列表面板的选中对象。
-///
-/// 平铺（Flat）视图只可能选中曲目；按专辑（ByAlbum）视图还可以选中
-/// 组头（用于折叠/展开）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Selection {
-    /// 选中曲目（item index）。
-    Track(usize),
-    /// 选中专辑组头（专辑名）。
-    Album(String),
-}
-
-/// 播放列表的一条显示行。
-///
-/// 渲染层遍历这个列表绘制，移动选中、滚动偏移都以它为基准。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlaylistRow {
-    /// 专辑组头（可折叠）。
-    AlbumHeader {
-        /// 专辑名（无专辑的曲目归入"未知专辑"）。
-        album: String,
-        /// 该专辑包含的曲目索引（按曲序排列）。
-        track_indices: Vec<usize>,
-    },
-    /// 曲目。
-    Track {
-        /// 条目索引。
-        item_index: usize,
-    },
-}
+// 显示行与选中对象：规则在 mediax，类型随规则走。
+pub use tuneux_mediax::playlist_view::{PlaylistRow, Selection};
+pub use tuneux_mediax::PlaylistView;
 
 /// 焦点面板（用于 Tab 切换）。当前只有浏览器和播放列表两个面板，
 /// 元数据面板只读不参与焦点。
@@ -58,7 +38,7 @@ pub enum Panel {
     Playlist,
 }
 
-/// 播放列表（导航核心 + UI 呈现状态）。
+/// 播放列表（导航核心 + 视图状态）。
 #[derive(Debug, Clone)]
 pub struct Playlist {
     /// 导航核心（领域层）：条目、current、history、shuffle、显示序。
@@ -73,6 +53,22 @@ pub struct Playlist {
     collapsed_albums: HashSet<String>,
 }
 
+/// 导航核心的方法直接可用：`playlist.add(...)`、`playlist.next(...)` 等不必再经
+/// 转发。与视图状态有关的 `clear` / `remove` 是本类型自己的方法，优先于核心的。
+impl Deref for Playlist {
+    type Target = PlaylistCore;
+
+    fn deref(&self) -> &PlaylistCore {
+        &self.core
+    }
+}
+
+impl DerefMut for Playlist {
+    fn deref_mut(&mut self) -> &mut PlaylistCore {
+        &mut self.core
+    }
+}
+
 impl Default for Playlist {
     fn default() -> Self {
         Self::new()
@@ -80,7 +76,7 @@ impl Default for Playlist {
 }
 
 impl Playlist {
-    /// 新建空播放列表（基础版默认按专辑分组）。
+    /// 新建空播放列表（fx 默认平铺；按专辑分组由 `g` 切换）。
     pub fn new() -> Self {
         Self {
             core: PlaylistCore::new_random(),
@@ -91,133 +87,32 @@ impl Playlist {
         }
     }
 
-    // =========================================================================
-    // 导航核心（委托给 PlaylistCore）
-    // =========================================================================
-
-    /// 加一个条目（按插入序追加）。
-    pub fn add(&mut self, item: PlaylistItem) {
-        self.core.add(item);
-    }
-
-    /// 批量加入。
-    pub fn add_many(&mut self, items: impl IntoIterator<Item = PlaylistItem>) {
-        self.core.add_many(items);
-    }
-
-    /// 去重加入单个条目。
-    pub fn add_dedup(&mut self, item: PlaylistItem) -> bool {
-        self.core.add_dedup(item)
-    }
-
-    /// 去重批量加入，返回实际加入数量。
-    pub fn add_many_dedup(&mut self, items: impl IntoIterator<Item = PlaylistItem>) -> usize {
-        self.core.add_many_dedup(items)
-    }
-
-    /// 清空列表，重置导航与 UI 状态。
+    /// 清空列表，重置导航与视图状态。
     pub fn clear(&mut self) {
         self.core.clear();
         self.selected = None;
-        self.collapsed_albums.clear();
-        // 回收 scroll：清空后行数为 0，旧偏移会让重加条目后从空行区起画
-        //（与 remove() 的钳制同口径）。
+        // 行数归零后滚动偏移一并复位（remove 有钳制、此处同样回收，
+        // 否则清空后重加条目面板从旧偏移起画、整块空白）。
         self.scroll = 0;
+        self.collapsed_albums.clear();
     }
 
-    /// 删除指定项（item index），同步调整 current/selected/history/折叠。
+    /// 删除指定项（item index），同步调整 current/selected/折叠。
     pub fn remove(&mut self, index: usize) -> bool {
         if !self.core.remove(index) {
             return false;
         }
         // 回收 scroll：删除条目后行数减少，防止 skip(scroll) 越过新行数致面板空白。
         self.scroll = self.scroll.min(self.len().saturating_sub(1));
-
-        // 调整 selected
-        self.selected = match self.selected.take() {
-            Some(Selection::Track(i)) if i == index => None,
-            Some(Selection::Track(i)) if i > index => Some(Selection::Track(i - 1)),
-            other => other,
-        };
-
-        // 清理折叠状态：只保留 items 中仍存在的专辑（无专辑曲目 = 空串哨兵）
-        let existing: HashSet<String> = self
-            .core
-            .items()
-            .iter()
-            .map(|it| it.album.clone().unwrap_or_default())
-            .collect();
-        self.collapsed_albums.retain(|a| existing.contains(a));
+        self.selected = rules::selection_after_remove(self.selected.take(), index);
+        // 只保留 items 中仍存在的专辑（无专辑 = 空串哨兵）。
+        self.collapsed_albums
+            .retain(|album| rules::existing_albums(self.core.items()).contains(album));
         true
     }
 
-    /// 条目数量。
-    pub fn len(&self) -> usize {
-        self.core.len()
-    }
-
-    /// 播放列表是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.core.is_empty()
-    }
-
-    /// 全部条目（只读视图）。
-    pub fn items(&self) -> &[PlaylistItem] {
-        self.core.items()
-    }
-
-    /// 当前选中条目下标（空列表为 None）。
-    pub fn current_index(&self) -> Option<usize> {
-        self.core.current_index()
-    }
-
-    /// 是否随机播放。
-    pub fn is_shuffle(&self) -> bool {
-        self.core.is_shuffle()
-    }
-
-    /// 随机模式（转发 PlaylistCore）。
-    pub fn shuffle_mode(&self) -> tuneux_mediax::ShuffleMode {
-        self.core.shuffle_mode()
-    }
-
-    /// 设定随机模式（转发）。
-    pub fn set_shuffle_mode(&mut self, mode: tuneux_mediax::ShuffleMode) {
-        self.core.set_shuffle_mode(mode);
-    }
-
-    /// 跳到指定项（用户手动点选）。
-    pub fn jump_to(&mut self, index: usize) -> bool {
-        self.core.jump_to(index)
-    }
-
-    /// 仅设置当前项，不修改 history。
-    pub fn set_current(&mut self, index: usize) -> bool {
-        self.core.set_current(index)
-    }
-
-    /// 预览下一曲条目（Gapless 预载用）。
-    pub fn peek_next_item(&self, repeat: RepeatMode) -> Option<&PlaylistItem> {
-        self.core.peek_next_item(repeat)
-    }
-
-    /// 进入下一曲。
-    pub fn next(&mut self, repeat: RepeatMode) -> NavOutcome {
-        self.core.next(repeat)
-    }
-
-    /// 进入上一曲。
-    pub fn prev(&mut self, repeat: RepeatMode) -> NavOutcome {
-        self.core.prev(repeat)
-    }
-
-    /// 计算显示序（委托核心）。
-    pub fn display_order(&self) -> Vec<usize> {
-        self.core.display_order()
-    }
-
     // =========================================================================
-    // UI 呈现状态（产品层）
+    // 视图状态
     // =========================================================================
 
     /// 面板选中对象（曲目或组头）。
@@ -258,9 +153,7 @@ impl Playlist {
 
     /// 折叠/展开某专辑。
     pub fn toggle_album(&mut self, album: &str) {
-        if self.collapsed_albums.contains(album) {
-            self.collapsed_albums.remove(album);
-        } else {
+        if !self.collapsed_albums.remove(album) {
             self.collapsed_albums.insert(album.to_string());
         }
     }
@@ -278,50 +171,7 @@ impl Playlist {
     /// 当前视图的"展开前"显示行：ByAlbum 时每专辑一个组头+该组全部曲目，
     /// Flat 时只有曲目。
     pub fn display_rows(&self, view: PlaylistView) -> Vec<PlaylistRow> {
-        match view {
-            PlaylistView::Flat => self
-                .display_order()
-                .into_iter()
-                .map(|i| PlaylistRow::Track { item_index: i })
-                .collect(),
-            PlaylistView::ByAlbum => {
-                let mut rows = Vec::new();
-                let mut current_album: Option<String> = None;
-                let mut current_tracks: Vec<usize> = Vec::new();
-                for idx in self.display_order() {
-                    // 无专辑曲目以空串作分组哨兵：渲染层翻译为「未知专辑」，
-                    // 折叠/选中状态存哨兵值，切换语言不漂移。
-                    let album = self.items()[idx].album.clone().unwrap_or_default();
-                    match &current_album {
-                        Some(a) if *a == album => current_tracks.push(idx),
-                        _ => {
-                            if let Some(a) = current_album.take() {
-                                rows.push(PlaylistRow::AlbumHeader {
-                                    album: a.clone(),
-                                    track_indices: current_tracks.clone(),
-                                });
-                                for &t in &current_tracks {
-                                    rows.push(PlaylistRow::Track { item_index: t });
-                                }
-                                current_tracks.clear();
-                            }
-                            current_album = Some(album);
-                            current_tracks.push(idx);
-                        }
-                    }
-                }
-                if let Some(a) = current_album {
-                    rows.push(PlaylistRow::AlbumHeader {
-                        album: a.clone(),
-                        track_indices: current_tracks.clone(),
-                    });
-                    for &t in &current_tracks {
-                        rows.push(PlaylistRow::Track { item_index: t });
-                    }
-                }
-                rows
-            }
-        }
+        rules::display_rows(&self.core, view)
     }
 
     /// 当前视图的"折叠后"可见行（折叠的专辑只保留组头）。
@@ -329,123 +179,58 @@ impl Playlist {
         match view {
             PlaylistView::Flat => self.display_rows(view),
             PlaylistView::ByAlbum => {
-                let mut out = Vec::new();
-                let mut skip = false;
-                for row in self.display_rows(view) {
-                    match row {
-                        PlaylistRow::AlbumHeader {
-                            album,
-                            track_indices,
-                        } => {
-                            out.push(PlaylistRow::AlbumHeader {
-                                album: album.clone(),
-                                track_indices: track_indices.clone(),
-                            });
-                            skip = self.collapsed_albums.contains(&album);
-                        }
-                        PlaylistRow::Track { item_index } => {
-                            if !skip {
-                                out.push(PlaylistRow::Track { item_index });
-                            }
-                        }
-                    }
-                }
-                out
+                rules::visible_rows(self.display_rows(view).iter(), &self.collapsed_albums)
             }
         }
     }
 
-    /// 显示行 → 选中对象。
-    fn selection_of(row: &PlaylistRow) -> Selection {
-        match row {
-            PlaylistRow::AlbumHeader { album, .. } => Selection::Album(album.clone()),
-            PlaylistRow::Track { item_index } => Selection::Track(*item_index),
-        }
-    }
-
-    /// 判断显示行是否等于选中对象。
-    fn row_matches(row: &PlaylistRow, sel: &Selection) -> bool {
-        match (row, sel) {
-            (PlaylistRow::AlbumHeader { album, .. }, Selection::Album(a)) => album == a,
-            (PlaylistRow::Track { item_index }, Selection::Track(i)) => item_index == i,
-            _ => false,
-        }
-    }
-
-    /// 按给定的显示行调整滚动偏移，确保选中项始终可见。
+    /// 让选中项所在的行进入可视窗（在窗上方则上拉、在窗下方则使其成为末行；
+    /// 窗内不动）。基础版没有这一步（它用居中滚动），fx 的长按连续滚动靠它贴边。
     pub fn ensure_visible_in_rows(&mut self, rows: &[PlaylistRow], visible: usize) {
-        let Some(sel) = self.selected.clone() else {
+        let Some(pos) = rules::selection_position(rows, self.selected.as_ref()) else {
             return;
         };
-        if visible == 0 {
-            return;
+        if let Some(scroll) = tuneux_commonx::list_scroll::ensure_visible(pos, self.scroll, visible)
+        {
+            self.scroll = scroll;
         }
-        let Some(pos) = rows.iter().position(|r| Self::row_matches(r, &sel)) else {
+    }
+
+    /// 按给定的显示行调整滚动偏移，使选中项尽量保持在可视窗口中间。
+    pub fn center_selected_in_rows(&mut self, rows: &[PlaylistRow], visible: usize) {
+        let Some(pos) = rules::selection_position(rows, self.selected.as_ref()) else {
             return;
         };
-        if pos < self.scroll {
-            self.scroll = pos;
-        }
-        if pos >= self.scroll + visible {
-            self.scroll = pos.saturating_sub(visible) + 1;
+        if let Some(scroll) = tuneux_commonx::list_scroll::centered(pos, rows.len(), visible) {
+            self.scroll = scroll;
         }
     }
 
     /// 面板选择上移（不修改 current），按当前视图的可见行移动。
     pub fn move_selection_up(&mut self) {
-        let rows = self.visible_rows(self.view);
-        if rows.is_empty() {
-            return;
-        }
-        let cur_pos = self
-            .selected
-            .as_ref()
-            .and_then(|sel| rows.iter().position(|r| Self::row_matches(r, sel)));
-        match cur_pos {
-            Some(pos) if pos > 0 => self.selected = Some(Self::selection_of(&rows[pos - 1])),
-            Some(_) => {}
-            None => {
-                if let Some(last) = rows.last() {
-                    self.selected = Some(Self::selection_of(last));
-                }
-            }
-        }
+        self.step_selection(rules::SelectionStep::Up);
     }
 
     /// 面板选择下移（不修改 current）。
     pub fn move_selection_down(&mut self) {
-        let rows = self.visible_rows(self.view);
-        if rows.is_empty() {
-            return;
-        }
-        let cur_pos = self
-            .selected
-            .as_ref()
-            .and_then(|sel| rows.iter().position(|r| Self::row_matches(r, sel)));
-        match cur_pos {
-            Some(pos) if pos + 1 < rows.len() => {
-                self.selected = Some(Self::selection_of(&rows[pos + 1]))
-            }
-            Some(_) => {}
-            None => {
-                if let Some(first) = rows.first() {
-                    self.selected = Some(Self::selection_of(first));
-                }
-            }
-        }
+        self.step_selection(rules::SelectionStep::Down);
     }
 
     /// 面板选择移到可见行第一行。
     pub fn move_selection_to_top(&mut self) {
-        if let Some(first) = self.visible_rows(self.view).first() {
-            self.selected = Some(Self::selection_of(first));
-        }
+        self.step_selection(rules::SelectionStep::First);
     }
 
     /// 面板选择移到可见行最后一行。
     pub fn move_selection_to_bottom(&mut self) {
-        if let Some(last) = self.visible_rows(self.view).last() {
-            self.selected = Some(Self::selection_of(last));
+        self.step_selection(rules::SelectionStep::Last);
+    }
+
+    /// 在当前视图的可见行里移动选中；规则返回 `None`（已在边界 / 无行）时保持不动。
+    fn step_selection(&mut self, step: rules::SelectionStep) {
+        let rows = self.visible_rows(self.view);
+        if let Some(sel) = rules::step_selection(&rows, self.selected.as_ref(), step) {
+            self.selected = Some(sel);
         }
     }
 
@@ -458,146 +243,112 @@ impl Playlist {
 }
 
 // =============================================================================
-// 单元测试（UI 呈现状态）
+// 单元测试（fx 产品的接线：状态 + 共享规则；规则本身由 mediax 的单测覆盖）
 // =============================================================================
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn item(album: Option<&str>, track: Option<u32>, name: &str) -> PlaylistItem {
+    fn track(album: Option<&str>, no: u32, name: &str) -> PlaylistItem {
         PlaylistItem {
             path: PathBuf::from(name),
             album: album.map(String::from),
-            track_number: track,
+            track_number: Some(no),
             cue: None,
         }
     }
 
+    /// 选中行滚出可视窗时偏移跟上：向上滚回、向下使其成为末行、窗内不动、窗高 0 不动。
     #[test]
-    fn display_rows_groups_by_album() {
-        let mut p = Playlist::new();
-        p.add(item(Some("A"), Some(1), "/a1.mp3"));
-        p.add(item(Some("A"), Some(2), "/a2.mp3"));
-        p.add(item(Some("B"), Some(1), "/b1.mp3"));
-        p.add(item(None, None, "/no.mp3"));
-
-        let rows = p.display_rows(PlaylistView::ByAlbum);
-        assert_eq!(rows.len(), 7);
-        assert!(matches!(&rows[0], PlaylistRow::AlbumHeader { album, .. } if album == "A"));
-        assert!(matches!(&rows[1], PlaylistRow::Track { item_index: 0 }));
-        assert!(matches!(&rows[3], PlaylistRow::AlbumHeader { album, .. } if album == "B"));
-        assert!(matches!(&rows[5], PlaylistRow::AlbumHeader { album, .. } if album.is_empty()));
-        assert!(matches!(&rows[6], PlaylistRow::Track { item_index: 3 }));
+    fn ensure_visible_scrolls_to_keep_selection_in_window() {
+        let mut p = Playlist::new(); // 默认平铺
+                                     // 文件名补零：显示序按路径排序，补零后行号与编号一致。
+        for i in 0..30 {
+            p.add(track(None, 1, &format!("/{i:02}.mp3")));
+        }
+        let rows = p.visible_rows(p.view());
+        p.set_selected(15);
+        p.ensure_visible_in_rows(&rows, 5);
+        assert_eq!(p.scroll(), 11, "15 - 5 + 1：选中行成为窗的末行");
+        p.set_selected(1);
+        p.ensure_visible_in_rows(&rows, 5);
+        assert_eq!(p.scroll(), 1, "在窗上方 → 偏移设为该行");
+        p.set_selected(3);
+        p.ensure_visible_in_rows(&rows, 5);
+        assert_eq!(p.scroll(), 1, "窗内不动");
+        p.ensure_visible_in_rows(&rows, 0);
+        assert_eq!(p.scroll(), 1, "窗高 0 不动");
+        p.clear();
+        assert_eq!(p.scroll(), 0, "清空后滚动偏移必须复位");
     }
 
+    /// fx 默认平铺视图；清空把选中、折叠、偏移一并复位。
     #[test]
-    fn collapse_hides_tracks() {
+    fn default_view_is_flat_and_clear_resets_everything() {
         let mut p = Playlist::new();
-        p.add(item(Some("A"), Some(1), "/a1.mp3"));
-        p.add(item(Some("A"), Some(2), "/a2.mp3"));
-        p.add(item(Some("B"), Some(1), "/b1.mp3"));
-
+        assert_eq!(p.view(), PlaylistView::Flat);
+        p.add(track(None, 1, "/a.mp3"));
+        p.jump_to(0);
         p.toggle_album("A");
-        assert!(p.is_album_collapsed("A"));
-
-        let rows = p.visible_rows(PlaylistView::ByAlbum);
-        assert_eq!(rows.len(), 3);
-        assert!(matches!(&rows[0], PlaylistRow::AlbumHeader { album, .. } if album == "A"));
-        assert!(matches!(&rows[1], PlaylistRow::AlbumHeader { album, .. } if album == "B"));
-        assert!(matches!(&rows[2], PlaylistRow::Track { item_index: 2 }));
-
-        p.toggle_album("A");
-        assert_eq!(p.visible_rows(PlaylistView::ByAlbum).len(), 5);
+        p.move_selection_to_bottom();
+        p.set_selected(0);
+        p.toggle_view();
+        assert_eq!(p.view(), PlaylistView::ByAlbum);
+        p.clear();
+        assert!(p.is_empty());
+        assert_eq!(p.selected(), None);
+        assert!(!p.is_album_collapsed("A"));
+        assert_eq!(
+            p.view(),
+            PlaylistView::ByAlbum,
+            "视图不是「状态数据」，清空不改动"
+        );
     }
 
+    /// 删除条目：选中索引前移 / 取消；被删专辑的折叠状态一并清掉。
     #[test]
-    fn selection_moves_onto_album_header() {
+    fn remove_shifts_selection_and_prunes_collapsed_albums() {
         let mut p = Playlist::new();
-        // fx 默认 Flat，本测试验证 ByAlbum 组头选中行为，先切到 ByAlbum。
+        p.add(track(Some("A"), 1, "/a1.mp3"));
+        p.add(track(Some("A"), 2, "/a2.mp3"));
+        p.add(track(Some("B"), 1, "/b1.mp3"));
+        p.toggle_album("B");
+        assert!(p.is_album_collapsed("B"));
+        p.set_selected(2);
+        assert!(p.remove(2));
+        assert_eq!(p.selected(), None, "删的是选中项");
+        assert!(!p.is_album_collapsed("B"), "B 已不在列表里，折叠状态清掉");
+        p.set_selected(1);
+        assert!(p.remove(0));
+        assert_eq!(p.selected_track(), Some(0), "选中的在删除位之后 → 减一");
+        assert!(!p.is_album_collapsed("B") && !p.is_album_collapsed("A"));
+    }
+
+    /// 按专辑视图下，选择在可见行（含组头）间移动；边界处不动。
+    #[test]
+    fn selection_walks_visible_rows_including_headers() {
+        let mut p = Playlist::new();
         p.set_view(PlaylistView::ByAlbum);
-        p.add(item(Some("A"), Some(1), "/a1.mp3"));
-        p.add(item(Some("A"), Some(2), "/a2.mp3"));
-
+        p.add(track(Some("A"), 1, "/a1.mp3"));
+        p.add(track(Some("A"), 2, "/a2.mp3"));
+        p.toggle_album("A"); // 折叠后可见行只剩组头
         p.move_selection_down();
         assert!(matches!(p.selected(), Some(Selection::Album(a)) if a == "A"));
         p.move_selection_down();
+        assert!(
+            matches!(p.selected(), Some(Selection::Album(a)) if a == "A"),
+            "末行再下移不动"
+        );
+        p.toggle_album("A");
+        p.move_selection_down();
         assert_eq!(p.selected_track(), Some(0));
-    }
-
-    #[test]
-    fn move_selection_from_none_picks_endpoints() {
-        let mut p_down = Playlist::new();
-        p_down.set_view(PlaylistView::Flat);
-        for i in 0..3 {
-            p_down.add(item(None, None, &format!("/{i}.mp3")));
-        }
-        p_down.move_selection_down();
-        assert_eq!(p_down.selected_track(), Some(0));
-
-        let mut p_up = Playlist::new();
-        p_up.set_view(PlaylistView::Flat);
-        for i in 0..3 {
-            p_up.add(item(None, None, &format!("/{i}.mp3")));
-        }
-        p_up.move_selection_up();
-        assert_eq!(p_up.selected_track(), Some(2));
-    }
-
-    #[test]
-    fn move_selection_at_boundary_clamps() {
-        let mut p = Playlist::new();
-        p.set_view(PlaylistView::Flat);
-        for i in 0..3 {
-            p.add(item(None, None, &format!("/{i}.mp3")));
-        }
-        p.set_selected(0);
         p.move_selection_up();
-        assert_eq!(p.selected_track(), Some(0));
-        p.set_selected(2);
-        p.move_selection_down();
-        assert_eq!(p.selected_track(), Some(2));
-    }
-
-    #[test]
-    fn remove_adjusts_selected_and_scroll() {
-        let mut p = Playlist::new();
-        for i in 0..5 {
-            p.add(item(None, None, &format!("/{i}.mp3")));
-        }
-        p.jump_to(3);
-        p.set_selected(4);
-        assert!(p.remove(1));
-        assert_eq!(p.current_index(), Some(2), "current 3 → 2");
-        assert_eq!(p.selected_track(), Some(3), "selected 4 → 3");
-    }
-
-    #[test]
-    fn clear_resets_ui_state() {
-        let mut p = Playlist::new();
-        p.add(item(None, None, "/a.mp3"));
-        p.jump_to(0);
-        p.move_selection_down();
-        p.toggle_album("未知专辑");
-        p.clear();
-        assert!(p.is_empty());
-        assert_eq!(p.current_index(), None);
-        assert_eq!(p.selected(), None);
-        assert!(!p.is_album_collapsed("未知专辑"));
-    }
-
-    /// clear 必须复位滚动偏移——清空后行数为 0，旧偏移会让
-    /// 重加条目后从空白行区起画（remove 有钳制、clear 曾经漏掉）。
-    #[test]
-    fn clear_resets_scroll() {
-        let mut p = Playlist::new();
-        for i in 0..10 {
-            p.add(item(None, None, &format!("/{i}.mp3")));
-        }
-        p.set_selected(9);
-        p.ensure_visible_in_rows(&p.visible_rows(PlaylistView::Flat), 3);
-        assert!(p.scroll() > 0, "前置：选中末行且窗高 3 应产生滚动偏移");
-        p.clear();
-        assert_eq!(p.scroll(), 0, "清空后滚动偏移必须复位");
+        p.move_selection_up();
+        assert!(matches!(p.selected(), Some(Selection::Album(a)) if a == "A"));
+        p.move_selection_to_bottom();
+        assert_eq!(p.selected_track(), Some(1));
+        p.move_selection_to_top();
+        assert!(matches!(p.selected(), Some(Selection::Album(a)) if a == "A"));
     }
 }

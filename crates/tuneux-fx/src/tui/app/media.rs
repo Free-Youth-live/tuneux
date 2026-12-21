@@ -8,10 +8,57 @@ use tuneux_mediax::metadata;
 
 use super::App;
 
+/// 元数据缓存上限（条目已剥离封面字节，单条很小；上限防大库无限积累）。
+const METADATA_CACHE_MAX: usize = 500;
+/// 预取窗口：从当前播放位置向前覆盖的显示序条目数。小于缓存上限，使窗口内
+/// 条目加上近期历史可常驻缓存，避免「预取→逐出→再预取」抖动；随播放推进
+/// 窗口前移，后段专辑在被播到/接近时自然补齐。
+const PREFETCH_WINDOW: usize = 300;
+
+/// 写入元数据缓存并执行 LRU 上限：命中旧条目移到队尾（最近使用），新条目
+/// 入队尾，超上限逐出队头（最久未用）；`protect`（正在播放的曲目）绝不逐出。
+fn metadata_insert_lru(
+    cache: &mut std::collections::HashMap<std::path::PathBuf, metadata::TrackMetadata>,
+    order: &mut std::collections::VecDeque<std::path::PathBuf>,
+    path: std::path::PathBuf,
+    md: metadata::TrackMetadata,
+    protect: Option<&std::path::Path>,
+) {
+    if let Some(pos) = order.iter().position(|p| *p == path) {
+        order.remove(pos);
+    }
+    order.push_back(path.clone());
+    cache.insert(path, md);
+    while order.len() > METADATA_CACHE_MAX {
+        let Some(old) = order.pop_front() else { break };
+        if protect.is_some_and(|p| p == old.as_path()) {
+            order.push_back(old);
+            continue;
+        }
+        cache.remove(&old);
+    }
+}
+
+/// 命中缓存时把路径标记为最近使用（移到使用序队尾）。
+fn metadata_touch(
+    order: &mut std::collections::VecDeque<std::path::PathBuf>,
+    path: &std::path::Path,
+) {
+    if let Some(pos) = order.iter().position(|p| p == path) {
+        order.remove(pos);
+    }
+    order.push_back(path.to_path_buf());
+}
+
 impl App {
     /// 扫描结果合入时把缺失路径交给后台元数据池，不在 UI 线程读盘。
     pub(crate) fn fill_scan_metadata_cache(&mut self, items: &[tuneux_mediax::PlaylistItem]) {
         for item in items {
+            // 上限守卫：避免超大目录一次性把预取队列冲爆（旧做法无守卫）；
+            // 远离当前曲的条目由窗口化 request_missing_metadata 在接近时补齐。
+            if self.metadata_cache.len() + self.metadata_pending.len() >= METADATA_CACHE_MAX {
+                break;
+            }
             // CUE 标题/表演者已在分轨引用中；同路径分轨共用一次整轨读取。
             if item.cue.is_some()
                 || self.metadata_cache.contains_key(&item.path)
@@ -23,6 +70,47 @@ impl App {
         }
     }
 
+    /// 按缺失补请求：把播放列表里**尚未进缓存**的条目提交给后台元数据池。
+    ///
+    /// `fill_scan_metadata_cache` 只覆盖「扫描合入」这一入口；启动恢复、
+    /// M3U 导入、拖拽、单文件加入进来的条目不经过它，缓存里没有记录——
+    /// 时长列空白，专辑组头也汇总不到它们。本函数按显示序补这些缺口。
+    ///
+    /// 节流：每帧最多 `budget` 条；已在队列的不重复提交；CUE 分轨共用
+    /// 整轨文件，按路径只提交一次。返回本帧实际提交条数。
+    pub(crate) fn request_missing_metadata(&mut self, budget: usize) -> usize {
+        let order = self.playlist.display_order();
+        if order.is_empty() {
+            return 0;
+        }
+        // 从当前播放位置在显示序中的落点起、向前覆盖 PREFETCH_WINDOW 条：
+        // 优先补当前曲附近，随播放推进窗口前移，后段专辑被接近时补齐。
+        let start = self
+            .playlist
+            .current_index()
+            .and_then(|ci| order.iter().position(|&i| i == ci))
+            .unwrap_or(0);
+        let window = order.len().min(PREFETCH_WINDOW);
+        let mut submitted = 0usize;
+        for off in 0..window {
+            if submitted >= budget {
+                break;
+            }
+            let index = order[(start + off) % order.len()];
+            let Some(item) = self.playlist.items().get(index) else {
+                continue;
+            };
+            if self.metadata_cache.contains_key(&item.path)
+                || !self.metadata_pending.insert(item.path.clone())
+            {
+                continue;
+            }
+            self.metadata_pool.submit(item.path.clone());
+            submitted += 1;
+        }
+        submitted
+    }
+
     /// 有界合入后台标签结果；热路径已提取的缓存不被旧结果覆盖。
     pub(crate) fn drain_metadata_backfill(&mut self, limit: usize) {
         let mut drained = 0;
@@ -31,7 +119,18 @@ impl App {
                 break;
             };
             self.metadata_pending.remove(&path);
-            self.metadata_cache.entry(path).or_insert(metadata);
+            // 只补缺失项；经 LRU 上限维护，保护当前曲（旧做法无上限，回填可无限增长）。
+            if !self.metadata_cache.contains_key(&path) {
+                let mut metadata = metadata;
+                metadata.cover = None;
+                metadata_insert_lru(
+                    &mut self.metadata_cache,
+                    &mut self.metadata_order,
+                    path,
+                    metadata,
+                    self.current_path.as_deref(),
+                );
+            }
             drained += 1;
         }
     }
@@ -42,66 +141,28 @@ impl App {
     /// 超过上限时只清掉**非当前曲目**的条目——保留正在播放的元数据
     ///（封面/歌词频繁读取），避免整体清空后下一帧又得重提当前曲目。
     pub fn get_or_extract_metadata(&mut self, path: &std::path::Path) -> metadata::TrackMetadata {
-        if let Some(cached) = self.metadata_cache.get(path) {
-            return cached.clone();
-        }
-        const METADATA_CACHE_MAX: usize = 500;
-        if self.metadata_cache.len() >= METADATA_CACHE_MAX {
-            // 只保留当前播放曲目，逐出其余（retain 保留谓词为真的条目）。
-            self.metadata_cache
-                .retain(|k, _| self.current_path.as_ref() == Some(k));
-            // 极端情况：当前曲目不在缓存，仍强制留一个空位。
-            if self.metadata_cache.len() >= METADATA_CACHE_MAX {
-                self.metadata_cache.clear();
-            }
+        if let Some(cached) = self.metadata_cache.get(path).cloned() {
+            // 命中即标记最近使用，LRU 逐出时优先保留近期看过的曲目。
+            metadata_touch(&mut self.metadata_order, path);
+            return cached;
         }
         let md = metadata::TrackMetadata::from_file(path);
         // 缓存不保留封面原始字节（封面可达数百 KB，500 条缓存会积累大量内存）：
         // 封面只随当前曲目保留在 current_metadata；命中缓存切回时按需补提取。
         let mut cached = md.clone();
         cached.cover = None;
-        self.metadata_cache.insert(path.to_path_buf(), cached);
+        // LRU 逐出最久未用条目腾位（保护当前曲），不再「整清除当前外全部」。
+        metadata_insert_lru(
+            &mut self.metadata_cache,
+            &mut self.metadata_order,
+            path.to_path_buf(),
+            cached,
+            self.current_path.as_deref(),
+        );
         md
     }
 
-    /// 按路径 + 目标尺寸取封面网格缩略图（带缓存）。
-    ///
-    /// 封面浏览网格专用：命中缓存直接返回 RGBA；未命中则提取封面字节→解码→缩放，
-    /// 结果按 (路径, 目标宽, 目标高) 缓存（None=无封面/解码失败，也缓存避免重复探测）。
-    /// 与 `get_or_extract_metadata`（缓存剥离封面字节）不同，这里专门保封面，供网格持久显示。
-    pub fn cover_grid_thumb(
-        &mut self,
-        path: &std::path::Path,
-        max_w: u32,
-        max_h: u32,
-    ) -> Option<&image::RgbaImage> {
-        let key = (path.to_path_buf(), max_w, max_h);
-        if !self.cover_thumb_cache.contains_key(&key) {
-            let thumb = Self::build_cover_thumb(path, max_w, max_h);
-            self.cover_thumb_cache.insert(key.clone(), thumb);
-        }
-        self.cover_thumb_cache.get(&key).and_then(|o| o.as_ref())
-    }
-
-    /// 提取封面字节并解码缩放为 RGBA 缩略图（无封面/解码失败返回 None）。
-    fn build_cover_thumb(
-        path: &std::path::Path,
-        max_w: u32,
-        max_h: u32,
-    ) -> Option<image::RgbaImage> {
-        let cover = metadata::TrackMetadata::from_file(path).cover?;
-        let img = image::load_from_memory(&cover.bytes).ok()?;
-        let (sw, sh) = (img.width().max(1), img.height().max(1));
-        let scale = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
-        let dw = ((sw as f32 * scale).round() as u32).max(1).min(max_w);
-        let dh = ((sh as f32 * scale).round() as u32).max(1).min(max_h);
-        Some(
-            img.resize_exact(dw, dh, image::imageops::FilterType::Triangle)
-                .to_rgba8(),
-        )
-    }
-
-    /// 加载当前曲目的歌词（统一入口，消除两处重复逻辑）。
+    /// 读取歌词（外部 .lrc 优先，其次内嵌标签）。
     ///
     /// 优先级：
     /// 1. 同目录同名 `.lrc`（如 稻香.mp3 → 稻香.lrc）——外部文件优先，方便用户自行替换；
@@ -136,7 +197,7 @@ impl App {
             }
         }
         // 缓存未命中——解码（慢路径，仅第一次）。
-        // 按优先级尝试多种格式检测：MIME → 魔术字节 → JPEG/PNG 遍历。
+        // 统一走 mediax 受限解码：MIME → 魔术字节 → JPEG/PNG/BMP，单边 ≤4096。
         match Self::decode_cover_bytes(&cover.bytes, &cover.mime) {
             Some(img) => {
                 self.cover_cache = Some((path, img));
@@ -187,27 +248,11 @@ impl App {
     }
 
     /// 解码封面原始字节为 DynamicImage。
+    /// 解码封面原始字节为 DynamicImage；走 mediax 的受限解码（单边 ≤4096，
+    /// 超限拒绝并回退无封面），异常内嵌图或文件夹大图不再触发巨分配。
     fn decode_cover_bytes(bytes: &[u8], mime: &str) -> Option<image::DynamicImage> {
-        // 1) MIME → ImageFormat
-        if let Some(fmt) = image::ImageFormat::from_mime_type(mime) {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
-                return Some(img);
-            }
-        }
-        // 2) 魔术字节探测
-        if let Ok(fmt) = image::guess_format(bytes) {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
-                return Some(img);
-            }
-        }
-        // 3) 遍历 JPEG / PNG
-        for fmt in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
-                return Some(img);
-            }
-        }
         // 解码失败由调用方记负缓存并经 UI 提示，不在此打日志（避免每帧刷屏）。
-        None
+        tuneux_mediax::artwork::decode_dynamic(bytes, (!mime.is_empty()).then_some(mime))
     }
 }
 

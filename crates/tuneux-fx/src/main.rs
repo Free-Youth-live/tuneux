@@ -25,7 +25,10 @@ use std::time::Duration;
 
 // 第三方库
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -112,7 +115,8 @@ fn run(
     };
 
     loop {
-        // 绘制前按当前终端尺寸校正浏览器/播放列表的滚动偏移（确保选中项可见）。
+        // 绘制前按当前终端尺寸校正浏览器/播放列表的滚动偏移：键盘与滚轮导航
+        // 保持选中项居中，鼠标单击列表时暂留原滚动位以保护双击命中行。
         // 高度推算统一走 layout_metrics（布局单一真相源）。
         let size = terminal.size()?;
         let metrics = layout_metrics(
@@ -153,7 +157,7 @@ fn run(
                 app.browser.apply_search_collected(entries, truncated);
             }
         }
-        // 播放列表行每帧只算一次，供滚动可见性校正与渲染共用。
+        // 播放列表行每帧只算一次，供居中滚动校正（鼠标单击时保留原位）与渲染共用。
         let rows = app.playlist_rows();
         // 插件可视化面板：每帧把最新频谱推给插件并取回字符画（仅插件面板
         // 可见且有插件装载时；插件只产文本、宿主负责贴上）。
@@ -182,8 +186,26 @@ fn run(
                 }
             }
         }
-        app.browser.ensure_visible(metrics.browser_visible_h);
-        app.ensure_playlist_visible(&rows, metrics.playlist_visible_rows);
+        if app.keep_scroll_after_click {
+            app.browser.ensure_visible(metrics.browser_visible_h);
+            app.ensure_playlist_visible(&rows, metrics.playlist_visible_rows);
+        } else {
+            app.browser.center_on_selected(metrics.browser_visible_h);
+            app.center_playlist_selected(&rows, metrics.playlist_visible_rows);
+        }
+
+        // 元数据后台回填：先合入结果、再按缺失补请求，然后才渲染——这样
+        // 本帧合入的时长当帧就能画出来（放在渲染之后会晚一帧）。
+        // 启动恢复与目录扫描共用同一回填；每帧有界合入，避免大列表阻塞绘制。
+        app.drain_metadata_backfill(64);
+        // 补非扫描入口（恢复 / M3U / 拖拽 / 单文件加入）的元数据缺口，
+        // 让时长列与组头汇总读齐；预取期间持续重绘直到追平。
+        let requested = app.request_missing_metadata(16);
+        // 封面墙缩略图：合入后台已建好的结果；池仍忙时持续重绘，
+        // 让封面随结果陆续出现（而不是首次打开卡住等全部建完）。
+        let covers_merged = app.cover_thumbs.drain(16);
+        let covers_busy = covers_merged > 0 || !app.cover_thumbs.is_idle();
+        let metadata_busy = requested > 0 || !app.metadata_pool.is_idle();
 
         // 渲染界面。
         let dt = last_frame.elapsed();
@@ -199,23 +221,36 @@ fn run(
             && app.engine.as_ref().is_some_and(|e| e.is_playing());
         let frame_wait = if animating {
             Duration::from_millis(33)
+        } else if metadata_busy || covers_busy {
+            // 元数据预取进行中：及时重绘，让时长列 / 组头随结果合入尽快出现。
+            Duration::from_millis(50)
         } else {
             Duration::from_millis(100)
         };
-        // 事件：frame_wait 超时 poll，只处理按下事件。
+        // 事件：frame_wait 超时 poll，放行 Press 与列表导航键的 Repeat。
         if event::poll(frame_wait)? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key) if is_key_event_accepted(&key, app.is_text_input_active()) => {
+                    app.keep_scroll_after_click = false;
+                    let picker_was_active = app.file_picker.is_some();
                     if !app.handle_key(key, config) {
                         break;
                     }
-                    // 浏览器位置变化后记入配置，便于下次启动恢复。
-                    config.last_dir = Some(app.browser.cwd().to_path_buf());
+                    if let Some(picker) = app.file_picker.as_ref() {
+                        config.last_dir = Some(picker.cwd().to_path_buf());
+                    } else if !picker_was_active {
+                        config.last_dir = Some(app.browser.cwd().to_path_buf());
+                    }
                 }
                 // 鼠标：单击选中 / 双击激活 / 滚轮移选中（tui/app/mouse.rs）。
                 Event::Mouse(me) => {
+                    let picker_was_active = app.file_picker.is_some();
                     app.handle_mouse(me, config);
-                    config.last_dir = Some(app.browser.cwd().to_path_buf());
+                    if let Some(picker) = app.file_picker.as_ref() {
+                        config.last_dir = Some(picker.cwd().to_path_buf());
+                    } else if !picker_was_active {
+                        config.last_dir = Some(app.browser.cwd().to_path_buf());
+                    }
                 }
                 _ => {}
             }
@@ -329,6 +364,7 @@ fn run(
                     None => break,
                 }
             }
+            app.finish_open_if_idle();
             if app.scan_pool.is_idle() && scan_added > 0 {
                 app.flash_message(
                     &app.i18n
@@ -338,8 +374,6 @@ fn run(
                 scan_added = 0;
             }
         }
-        // 启动恢复与目录扫描共用后台回填；每帧有界合入，避免大列表阻塞绘制。
-        app.drain_metadata_backfill(64);
 
         // Gapless 无缝切曲：解码线程已切到预载曲目，只发 track_switched 不发
         // finished。前端只更新 UI 状态（索引/元数据/进度基准），不重发 Play。
@@ -430,4 +464,60 @@ fn run(
         app.flash_message(&message);
     }
     Ok(())
+}
+
+/// 允许所有 Press 事件，以及列表导航键的长按 Repeat 事件；
+/// 释放事件与非导航键的 Repeat 均忽略，避免误触连发切换/删除。
+fn is_key_event_accepted(key: &KeyEvent, in_text_input: bool) -> bool {
+    match key.kind {
+        KeyEventKind::Press => true,
+        KeyEventKind::Repeat => {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return false;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => true,
+                KeyCode::Char('j' | 'k') => !in_text_input,
+                _ => false,
+            }
+        }
+        KeyEventKind::Release => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeatable_navigation_keys_allow_repeat_while_actions_do_not() {
+        let mk = |code, kind| KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Down, KeyEventKind::Repeat),
+            false
+        ));
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Up, KeyEventKind::Repeat),
+            true
+        ));
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Char('k'), KeyEventKind::Repeat),
+            false
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Char('k'), KeyEventKind::Repeat),
+            true
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Char(' '), KeyEventKind::Repeat),
+            false
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Down, KeyEventKind::Release),
+            false
+        ));
+    }
 }

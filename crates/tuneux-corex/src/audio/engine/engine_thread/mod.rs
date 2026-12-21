@@ -48,7 +48,7 @@ use super::{AudioCmd, DecoderCmd, SharedState};
 use self::audio_loop::audio_loop;
 use self::decoder_loop::decoder_loop;
 
-use self::stream_builder::RING_CAPACITY;
+use self::stream_builder::ring_capacity;
 
 /// 「当前曲目」引用：路径 + 可选区间（None = 整文件）。
 ///
@@ -76,8 +76,8 @@ pub(super) fn spawn_threads(
     let sample_format = config.sample_format;
     let device_channels = config.channels as usize;
 
-    // —— 创建 ringbuf ——
-    let ring = HeapRb::<f32>::new(RING_CAPACITY);
+    // —— 创建 ringbuf（按实际速率保留约 2 秒，不随高采样率缩短）——
+    let ring = HeapRb::<f32>::new(ring_capacity(device_sample_rate, device_channels));
     let (producer, consumer) = ring.split();
 
     // —— decoder 命令通道（音频线程 → 解码线程）——

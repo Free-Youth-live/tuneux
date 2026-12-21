@@ -4,6 +4,7 @@ package tuneux.android.stage0
 
 import android.content.Context
 import android.util.Log
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import uniffi.tuneux_ffilayerx.EngineCommand
@@ -64,6 +65,8 @@ object EngineHolder {
                 finishStartFailure(ticket)
                 return@Thread
             }
+            val logDir = File(context.applicationContext.filesDir, "logs").apply { mkdirs() }
+            created.enableDiagnosticLog(File(logDir, "tuneux-x.log").absolutePath)
             created.setListener(
                 object : EngineListener {
                     override fun onEvent(event: EngineEvent) {
@@ -71,12 +74,20 @@ object EngineHolder {
                         Log.i(TAG, "event: $event")
                         _lastEvent.value = event.toString()
                         when (event) {
-                            is EngineEvent.TrackFinished -> advanceNext()
+                            is EngineEvent.TrackFinished -> {
+                                val snapshot = engine?.snapshot()
+                                // 打开失败也会产生 TrackFinished；只有实际播过样本才清除连续失败。
+                                if (snapshot != null && snapshot.atEof && snapshot.positionS > 0.0) {
+                                    consecutiveFailures = 0
+                                }
+                                advanceNext()
+                            }
+                            is EngineEvent.TrackSwitched -> consecutiveFailures = 0
                             is EngineEvent.TrackFailed -> {
                                 android.util.Log.i(TAG, "trackFailed: ${engine?.takeLastError()}")
                                 consecutiveFailures++
                                 if (consecutiveFailures < 10) {
-                                    advanceNext()
+                                    advanceNext(afterFailure = true)
                                 } else {
                                     _currentPath.value = null
                                     releaseFocus?.invoke()
@@ -152,7 +163,7 @@ object EngineHolder {
     var repeatMode: String = "list"
 
     /// 自动连播不记录最近播放；播放链真正停止时立即释放焦点。
-    private fun advanceNext() {
+    private fun advanceNext(afterFailure: Boolean = false) {
         val list = _playlist.value
         if (list.isEmpty()) {
             _currentPath.value = null
@@ -161,6 +172,19 @@ object EngineHolder {
         }
         val current = _currentPath.value
         when {
+            afterFailure -> {
+                val candidates = if (shuffleEnabled && list.size > 1) list.filter { it != current } else list
+                // 候选全空才停：随机开且队列仅 2 首时剔除当前曲还剩 1 首候选，
+                // 应继续尝试而不是直接停止（连续失败计数兜底）。
+                if (candidates.isEmpty()) {
+                    _currentPath.value = null
+                    releaseFocus?.invoke()
+                } else {
+                    val index = list.indexOf(current)
+                    val next = if (index >= 0) (index + 1) % list.size else 0
+                    playInternal(list[next])
+                }
+            }
             repeatMode == "single" -> if (current != null) playInternal(current)
             shuffleEnabled -> {
                 val candidates = if (list.size > 1) list.filter { it != current } else list
@@ -181,24 +205,55 @@ object EngineHolder {
 
     /// 播放整组（媒体库入口语义）：队列替换为该组，从第一首开始播放。
     fun playGroup(tracks: List<String>) {
-        if (tracks.isEmpty()) return
-        _playlist.value = tracks
-        playItem(tracks.first())
+        val expanded = tracks.flatMap(::expandQueueItem)
+        if (expanded.isEmpty()) return
+        _playlist.value = expanded
+        playItem(expanded.first())
     }
 
-    /// 从媒体库点播单曲：先确保条目在队列（去重追加），再播放。
+    private fun expandQueueItem(item: String): List<String> {
+        if (!CueLoader.isCue(item)) return listOf(item)
+        return CueLoader.expandIfCue(item) ?: emptyList()
+    }
+
+    /// 从媒体库点播单曲：先确保条目在队列（去重追加），再播放；CUE 由点播入口展开。
     fun playFromLibrary(item: String) {
-        if (!_playlist.value.contains(item)) _playlist.value = _playlist.value + item
+        if (!CueLoader.isCue(item) && !_playlist.value.contains(item)) {
+            _playlist.value = _playlist.value + item
+        }
         playItem(item)
     }
 
-    /// 只有用户主动点播才清零失败计数并记录最近播放。
+    /// 用户主动点播：清零失败计数并记录最近播放；CUE 展开为真实音频分轨，不交给解码器。
     fun playItem(item: String) {
         consecutiveFailures = 0
+        if (CueLoader.isCue(item)) {
+            val tracks = CueLoader.expandIfCue(item)
+            if (tracks.isNullOrEmpty()) {
+                android.util.Log.e(TAG, "cue has no playable tracks: $item")
+                return
+            }
+            val merged = _playlist.value.toMutableList()
+            tracks.forEach { track -> if (!merged.contains(track)) merged.add(track) }
+            _playlist.value = merged
+            playItem(tracks.first())
+            return
+        }
         if (playInternal(item, recordRecent = true)) onUserPlay?.invoke()
     }
 
     private fun playInternal(item: String, recordRecent: Boolean = false): Boolean {
+        if (CueLoader.isCue(item)) {
+            val tracks = CueLoader.expandIfCue(item)
+            if (tracks.isNullOrEmpty()) {
+                android.util.Log.e(TAG, "cue has no playable tracks: $item")
+                return false
+            }
+            val merged = _playlist.value.toMutableList()
+            tracks.forEach { track -> if (!merged.contains(track)) merged.add(track) }
+            _playlist.value = merged
+            return playInternal(tracks.first(), recordRecent)
+        }
         val engineNow = engine ?: run {
             val context = appContext ?: return false
             // Service 正在重建时先登记动作，等引擎与播放环境都就绪后再执行，
@@ -209,14 +264,14 @@ object EngineHolder {
             )
             return true
         }
-        if (item.startsWith("cue://")) return playCueTrack(item, engineNow, recordRecent)
+        if (CueLoader.parseEntry(item) != null) return playCueTrack(item, engineNow, recordRecent)
         if (item.startsWith("content://")) {
             val context = appContext ?: return false
             val pfd = runCatching {
                 context.contentResolver.openFileDescriptor(android.net.Uri.parse(item), "r")
             }.getOrNull() ?: return false
             val fd = pfd.detachFd()
-            val hint = LibraryStore.displayNames.value[item] ?: item.substringAfterLast('/')
+            val hint = MediaNames.fromItem(context, item)
             android.util.Log.i(TAG, "playFd: hint=$hint fd=$fd")
             requestFocus?.invoke()
             engineNow.send(EngineCommand.PlayFd(fd, hint))
@@ -236,30 +291,29 @@ object EngineHolder {
     }
 
     private fun playCueTrack(item: String, engineNow: FfiEngine, recordRecent: Boolean): Boolean {
-        val body = item.removePrefix("cue://")
-        val parts = body.split('|')
-        if (parts.size < 4) return false
-        val audio = parts[0]
-        val start = parts[1].toDoubleOrNull() ?: 0.0
-        val end = parts[2].toDoubleOrNull() ?: -1.0
-        val title = parts[3]
+        val entry = CueLoader.parseEntry(item) ?: return false
+        val audio = entry.audio
         if (audio.startsWith("content://")) {
             val context = appContext ?: return false
             val pfd = runCatching {
                 context.contentResolver.openFileDescriptor(android.net.Uri.parse(audio), "r")
             }.getOrNull() ?: return false
             val fd = pfd.detachFd()
-            val hint = LibraryStore.displayNames.value[audio] ?: audio.substringAfterLast('/')
+            val hint = MediaNames.fromItem(context, audio)
             requestFocus?.invoke()
-            engineNow.send(EngineCommand.PlayRangeFd(fd, hint, start, if (end < 0) null else end))
+            engineNow.send(EngineCommand.PlayRangeFd(fd, hint, entry.startSecs, entry.endSecs))
         } else {
             requestFocus?.invoke()
-            engineNow.send(EngineCommand.PlayRange(audio, start, if (end < 0) null else end))
+            engineNow.send(EngineCommand.PlayRange(audio, entry.startSecs, entry.endSecs))
         }
-        _currentPath.value = "cue://$audio|$start|$end|$title"
+        _currentPath.value = item
         if (recordRecent) appContext?.let { LibraryStore.recordRecent(it, item) }
         return true
     }
+
+    /** 持久化使用分轨内相对位置；普通曲目与引擎绝对位置一致。 */
+    fun savedPosition(): Double =
+        ((_snapshot.value?.positionS ?: 0.0) - CueLoader.cueStart(_currentPath.value)).coerceAtLeast(0.0)
 
     /// 冷启动自动断点恢复：不是用户主动点播，不改最近播放，也不清除停止标记。
     fun playResumeItem(item: String, secs: Double): Boolean {
@@ -267,13 +321,18 @@ object EngineHolder {
             android.util.Log.e(TAG, "resume skipped: engine not ready")
             return false
         }
+        if (CueLoader.parseEntry(item) != null) {
+            val accepted = playCueTrack(item, engineNow, recordRecent = false)
+            if (accepted) seek(secs)
+            return accepted
+        }
         if (item.startsWith("content://")) {
             val context = appContext ?: return false
             val pfd = runCatching {
                 context.contentResolver.openFileDescriptor(android.net.Uri.parse(item), "r")
             }.getOrNull() ?: return false
             val fd = pfd.detachFd()
-            val hint = LibraryStore.displayNames.value[item] ?: item.substringAfterLast('/')
+            val hint = MediaNames.fromItem(context, item)
             requestFocus?.invoke()
             engineNow.send(EngineCommand.PlayResumeFd(fd, hint, secs))
         } else {
@@ -288,10 +347,19 @@ object EngineHolder {
     fun importFiles(paths: List<String>) {
         val merged = _playlist.value.toMutableList()
         paths.forEach { item ->
-            val expanded = CueLoader.expandIfCue(item) ?: listOf(item)
-            expanded.forEach { if (!merged.contains(it)) merged.add(it) }
+            expandQueueItem(item).forEach { if (!merged.contains(it)) merged.add(it) }
         }
         _playlist.value = merged
+    }
+
+    /// 以 M3U 内容替换队列：停止当前曲，不自动起播，并立即固化新状态，
+    /// 防止冷启动恢复把导入结果覆盖为旧队列。
+    fun replacePlaylist(paths: List<String>, context: android.content.Context) {
+        stopPlayback()
+        _currentPath.value = null
+        _playlist.value = emptyList()
+        importFiles(paths)
+        PlaylistStore.saveExplicit(context, PlaylistState(_playlist.value, null, 0.0))
     }
 
     fun setPlaylist(files: List<String>) {
@@ -311,7 +379,7 @@ object EngineHolder {
     /// 加入队列：playNext=true 时插到当前曲之后，否则追加到队尾。
     fun enqueue(paths: List<String>, playNext: Boolean = false) {
         val current = _playlist.value.toMutableList()
-        val incoming = paths.flatMap { item -> CueLoader.expandIfCue(item) ?: listOf(item) }
+        val incoming = paths.flatMap(::expandQueueItem)
             .filterNot { current.contains(it) }
         if (incoming.isEmpty()) return
         val currentIndex = current.indexOf(_currentPath.value)

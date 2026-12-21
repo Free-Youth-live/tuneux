@@ -1,0 +1,6 @@
+This application uses libraries from the FFmpeg project under LGPL-2.1-or-later.
+FFmpeg is not owned by the tuneux authors and the FFmpeg project does not endorse tuneux.
+The exact corresponding source, build configuration and library hashes are recorded in VERSIONS.txt.
+FFmpeg libraries remain separate dynamically linked frameworks embedded in this application.
+Source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Source archive SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e

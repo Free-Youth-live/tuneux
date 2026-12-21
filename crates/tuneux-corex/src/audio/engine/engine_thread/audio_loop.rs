@@ -236,9 +236,32 @@ pub(super) fn audio_loop(
     // 用设备名而非 Device 指针——dyn OutputDevice 不实现 Hash/PartialEq，无法直接比较。
     // 用 String 作为"当前绑定的默认设备"标识符，配合 Option<String> 表示"上一次不可用"。
     let mut last_default_device_name: Option<String> = device.name();
+    let mut last_snapshot = Instant::now();
 
     // —— 主命令循环 ——
     while !close.load(Ordering::Relaxed) {
+        if last_snapshot.elapsed() >= Duration::from_secs(10) {
+            let (underruns, missing_frames) = state.take_underrun_stats();
+            if underruns > 0 {
+                state.diagnostic_log(
+                    "buffer_underrun",
+                    &format!("events={underruns} missing_frames={missing_frames}"),
+                );
+            }
+            if state.is_playing() {
+                state.diagnostic_log(
+                    "playback_snapshot",
+                    &format!(
+                        "position={:.3} duration={:.3} stream_sr={} channels={}",
+                        state.position(current_stream_sr),
+                        state.duration(),
+                        current_stream_sr,
+                        state.stream_channels()
+                    ),
+                );
+            }
+            last_snapshot = Instant::now();
+        }
         // 无缝切曲同步：解码线程的权威曲目通知（详见
         // apply_track_refs）。必须在设备热切换检测之前消费，reload 才
         // 总是指向最新曲目。
@@ -619,11 +642,8 @@ pub(super) fn audio_loop(
                 state.reset_position(start_secs);
                 state.bump_flush();
                 let _ = state.take_playback_finished();
-                let _ = dec_cmd_tx.send(DecoderCmd::LoadSourceRange {
-                    source: source.clone(),
-                    start_secs,
-                    end_secs,
-                });
+                // 与 PlaySource / PlayRange 同序：先启动输出流，再加载区间；
+                // 反序会让流重建清掉解码线程首推的数据，Android 表现为进度停在起点。
                 let started = start_stream_with_retry(
                     &source,
                     device.as_ref(),
@@ -634,6 +654,11 @@ pub(super) fn audio_loop(
                     &state,
                     &failed_tx,
                 );
+                let _ = dec_cmd_tx.send(DecoderCmd::LoadSourceRange {
+                    source: source.clone(),
+                    start_secs,
+                    end_secs,
+                });
                 if started {
                     if let crate::audio::MediaSource::Path(p) = &source {
                         current_playback_path = Some(p.clone());

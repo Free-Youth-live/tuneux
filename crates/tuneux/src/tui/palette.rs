@@ -32,6 +32,8 @@ pub struct Palette {
     pub sel_bg: Color,
     /// 频谱柱体。
     pub bar: Color,
+    /// 三桶能量颜色，顺序为低 / 中 / 高；`None` = 三桶统一跟随频谱柱体。
+    pub band_colors: Option<[Color; 3]>,
     /// 获得焦点的面板标题色（经典 = 黄；磷光绿 = 与其它标题同色；
     /// 浅色主题按底色取深色）。
     pub title_focus: Color,
@@ -59,6 +61,8 @@ pub struct Palette {
     /// 反射式 TFT 渲染：封面黑位抬高、亮部压回中间调并带灰绿色调，电平阈值
     /// 彩色压暗。暗彩主题启用，模拟无背光屏的柔和低对比观感。
     pub dim_screen: bool,
+    /// 灰白与暗彩的 STN 外观标记；基础版不使用它切换点阵效果。
+    pub stn: bool,
 }
 
 /// 经典青框：与改造前的观感逐项一致（青框、灰字、深灰次要、浅青反白、
@@ -72,6 +76,7 @@ pub const CLASSIC: Palette = Palette {
     info: Color::Blue,
     sel_bg: Color::LightCyan,
     bar: Color::LightGreen,
+    band_colors: None,
     title_focus: Color::Yellow,
     key_fg: Color::DarkGray,
     title_fg: None,
@@ -81,6 +86,7 @@ pub const CLASSIC: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 
 /// 磷光绿：黑底绿字、亮绿框线、次级绿做次要文字、反白选中——早期绿屏
@@ -104,6 +110,7 @@ pub const PHOSPHOR: Palette = Palette {
     info: Color::Green,
     sel_bg: Color::LightGreen,
     bar: Color::LightGreen,
+    band_colors: None,
     title_focus: Color::LightGreen,
     key_fg: Color::White,
     title_fg: None,
@@ -113,6 +120,7 @@ pub const PHOSPHOR: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 
 /// 深蓝：经典 DOS / VGA 文本模式蓝底（`#0000AA`）+ 浅灰字、亮青边框、
@@ -126,6 +134,7 @@ pub const DEEPBLUE: Palette = Palette {
     info: Color::Rgb(85, 255, 255),
     sel_bg: Color::Rgb(0, 170, 170),
     bar: Color::Rgb(85, 255, 255),
+    band_colors: Some([Color::Rgb(255, 255, 85); 3]),
     title_focus: Color::Rgb(255, 255, 85),
     key_fg: Color::Rgb(255, 255, 85),
     title_fg: None,
@@ -135,6 +144,7 @@ pub const DEEPBLUE: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 
 /// 藏青：与 fx 内置回退配色同源，蓝黑底 `#10163A` + 灰字 + 青框 + 黄键号。
@@ -148,6 +158,7 @@ pub const NAVY: Palette = Palette {
     info: Color::Blue,
     sel_bg: Color::Gray,
     bar: Color::LightGreen,
+    band_colors: None,
     title_focus: Color::Yellow,
     key_fg: Color::Yellow,
     title_fg: None,
@@ -157,11 +168,11 @@ pub const NAVY: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 
-/// 终端原生：不铺底色 / 字色，其余角色用 `Color::Reset` 跟随终端自身
-/// 配色（给想用自己终端主题的用户留的退路，与 fx 的「终端原生」同义）。
-/// 选中反白底例外取白色——选中行恒配黑字，须保证任意终端底下可读。
+/// 终端原生：不铺底色 / 字色，文字跟随终端自身配色；频谱固定灰柱白帽，
+/// 与 fx / max 一致。选中反白底例外取白色——选中行恒配黑字，须保证可读。
 pub const TERMINAL: Palette = Palette {
     bg: None,
     fg: None,
@@ -170,17 +181,19 @@ pub const TERMINAL: Palette = Palette {
     ok: Color::Reset,
     info: Color::Reset,
     sel_bg: Color::White,
-    bar: Color::Reset,
+    bar: Color::Rgb(153, 153, 153),
+    band_colors: None,
     title_focus: Color::Reset,
     key_fg: Color::Reset,
     // 浅色终端下固定黄/白会失去对比：显式 Reset 跟随终端默认字色。
     title_fg: Some(Color::Reset),
     pass_fg: Some(Color::Reset),
     sel_fg: None,
-    peak_fg: Some(Color::Reset),
+    peak_fg: Some(Color::White),
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 
 /// 黑白单色：纯白底、纯黑字 / 框线 / 频谱柱，次要文字用 50% 灰；
@@ -194,6 +207,7 @@ pub const BLACKWHITE: Palette = Palette {
     info: Color::Rgb(0, 0, 0),
     sel_bg: Color::Rgb(0, 0, 0),
     bar: Color::Rgb(0, 0, 0),
+    band_colors: None,
     title_focus: Color::Rgb(0, 0, 0),
     key_fg: Color::Rgb(0, 0, 0),
     title_fg: Some(Color::Rgb(0, 0, 0)),
@@ -203,6 +217,7 @@ pub const BLACKWHITE: Palette = Palette {
     block_spectrum: true,
     monochrome: true,
     dim_screen: false,
+    stn: false,
 };
 
 /// 灰白：仿 FSTN 反射式液晶（掌机改良屏）——中性灰白浅底 + 近黑深灰字，
@@ -217,6 +232,7 @@ pub const GRAYWHITE: Palette = Palette {
     info: Color::Rgb(55, 55, 53),
     sel_bg: Color::Rgb(45, 45, 43),
     bar: Color::Rgb(27, 27, 25),
+    band_colors: None,
     title_focus: Color::Rgb(27, 27, 25),
     key_fg: Color::Rgb(27, 27, 25),
     title_fg: Some(Color::Rgb(27, 27, 25)),
@@ -226,6 +242,7 @@ pub const GRAYWHITE: Palette = Palette {
     block_spectrum: false,
     monochrome: true,
     dim_screen: false,
+    stn: true,
 };
 
 /// 暗彩：仿无背光反射式 TFT 彩屏——灰绿浅底、黑位抬高、低对比、低饱和。
@@ -240,6 +257,7 @@ pub const DIMCOLOR: Palette = Palette {
     info: Color::Rgb(76, 101, 130),
     sel_bg: Color::Rgb(72, 84, 68),
     bar: Color::Rgb(65, 112, 108),
+    band_colors: None,
     title_focus: Color::Rgb(133, 101, 55),
     key_fg: Color::Rgb(65, 72, 62),
     title_fg: Some(Color::Rgb(126, 85, 63)),
@@ -249,6 +267,7 @@ pub const DIMCOLOR: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: true,
+    stn: true,
 };
 
 const PHOSPHOR_ANSI: Palette = Palette {
@@ -264,6 +283,7 @@ const DEEPBLUE_ANSI: Palette = Palette {
     info: Color::LightCyan,
     sel_bg: Color::Cyan,
     bar: Color::LightCyan,
+    band_colors: Some([Color::Yellow; 3]),
     title_focus: Color::Yellow,
     key_fg: Color::Yellow,
     title_fg: None,
@@ -273,6 +293,7 @@ const DEEPBLUE_ANSI: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: false,
 };
 const NAVY_ANSI: Palette = Palette {
     bg: Some(Color::Blue),
@@ -288,6 +309,7 @@ const BLACKWHITE_ANSI: Palette = Palette {
     info: Color::Black,
     sel_bg: Color::Black,
     bar: Color::Black,
+    band_colors: None,
     title_focus: Color::Black,
     key_fg: Color::Black,
     title_fg: Some(Color::Black),
@@ -297,6 +319,7 @@ const BLACKWHITE_ANSI: Palette = Palette {
     block_spectrum: true,
     monochrome: true,
     dim_screen: false,
+    stn: false,
 };
 const GRAYWHITE_ANSI: Palette = Palette {
     bg: Some(Color::White),
@@ -307,6 +330,7 @@ const GRAYWHITE_ANSI: Palette = Palette {
     info: Color::Black,
     sel_bg: Color::Black,
     bar: Color::Black,
+    band_colors: None,
     title_focus: Color::Black,
     key_fg: Color::Black,
     title_fg: Some(Color::Black),
@@ -316,6 +340,7 @@ const GRAYWHITE_ANSI: Palette = Palette {
     block_spectrum: false,
     monochrome: true,
     dim_screen: false,
+    stn: true,
 };
 const DIMCOLOR_ANSI: Palette = Palette {
     bg: Some(Color::Gray),
@@ -326,6 +351,7 @@ const DIMCOLOR_ANSI: Palette = Palette {
     info: Color::Blue,
     sel_bg: Color::Black,
     bar: Color::Cyan,
+    band_colors: None,
     title_focus: Color::DarkGray,
     key_fg: Color::Black,
     title_fg: Some(Color::Black),
@@ -335,6 +361,7 @@ const DIMCOLOR_ANSI: Palette = Palette {
     block_spectrum: false,
     monochrome: false,
     dim_screen: false,
+    stn: true,
 };
 
 struct ThemeSpec {
@@ -984,8 +1011,8 @@ mod tests {
         }
         assert_eq!(
             select("terminal").peak_fg,
-            Some(Color::Reset),
-            "终端原生跟随默认字色"
+            Some(Color::White),
+            "终端原生峰值帽固定为白色"
         );
     }
 
@@ -1005,11 +1032,43 @@ mod tests {
     }
 
     #[test]
+    fn stn_skin_marks_do_not_change_palette_colors() {
+        assert!(select("graywhite").stn);
+        assert!(select("dimcolor").stn);
+        assert!(select("graywhite").monochrome && select("dimcolor").dim_screen);
+    }
+
+    #[test]
+    fn deepblue_bands_match_max_yellow() {
+        assert_eq!(
+            DEEPBLUE.band_colors,
+            Some([Color::Rgb(255, 255, 85); 3]),
+            "深蓝低 / 中 / 高三桶与 max 统一为 #FFFF55"
+        );
+        assert_eq!(
+            DEEPBLUE.bar,
+            Color::Rgb(85, 255, 255),
+            "主频谱柱仍保持亮青色"
+        );
+        assert_eq!(
+            ansi_fallback("deepblue").band_colors,
+            Some([Color::Yellow; 3]),
+            "非真彩终端使用 ANSI 黄色三桶"
+        );
+    }
+
+    #[test]
     fn terminal_theme_follows_terminal_colors() {
         let t = select("terminal");
         assert_eq!(t.bg, None);
         assert_eq!(t.fg, None);
         assert_eq!(t.chrome, Color::Reset);
+        assert_eq!(
+            t.bar,
+            Color::Rgb(153, 153, 153),
+            "终端原生频谱柱与 max 统一为 #999999"
+        );
+        assert_eq!(t.peak_fg, Some(Color::White), "终端原生峰值帽固定为白色");
         assert_eq!(t.sel_bg, Color::White, "选中底例外取白保黑字可读");
     }
 

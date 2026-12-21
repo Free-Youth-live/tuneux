@@ -47,11 +47,21 @@ fun MediaLibraryPage(
     metadata: Map<String, uniffi.tuneux_ffilayerx.TrackMetadata>,
     onOpenTree: () -> Unit,
     onRescan: () -> Unit,
+    onOpenQueue: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val isZh = SettingsStore.lang(context) == "zh"
     // 排序 lambda 非 Composable 上下文，空标题文案先取好再传入。
     val notPlayingLabel = tr("未在播放", "Not playing")
+    val categoryLabels = listOf(
+        tr("歌曲", "Songs"),
+        tr("专辑", "Albums"),
+        tr("艺术家", "Artists"),
+        tr("流派", "Genres"),
+        tr("文件夹", "Folders"),
+        tr("最近播放", "Recent"),
+    )
+    var showCategories by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(true) }
     var tab by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
     var query by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
     var sortMode by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -71,7 +81,7 @@ fun MediaLibraryPage(
         androidx.compose.runtime.mutableStateOf(false)
     }
     if (browserOpen) {
-        FileBrowserPage(Modifier.fillMaxSize(), onClose = { browserOpen = false })
+        FileBrowserPage(modifier, onClose = { browserOpen = false })
         return
     }
 
@@ -111,8 +121,22 @@ fun MediaLibraryPage(
     }
 
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("媒体库", "Library"), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                tr("媒体库", "Library"),
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
+            Row(modifier = Modifier.align(Alignment.CenterEnd)) {
+            androidx.compose.material3.IconButton(onClick = {
+                tab = 0
+                showCategories = false
+            }) {
+                Icon(
+                    Icons.Filled.Search,
+                    contentDescription = tr("搜索媒体库", "Search library"),
+                )
+            }
             androidx.compose.material3.IconButton(onClick = onRescan) {
                 Icon(
                     Icons.Filled.Refresh,
@@ -131,6 +155,32 @@ fun MediaLibraryPage(
                     contentDescription = tr("浏览设备文件", "Browse device files"),
                 )
             }
+            }
+        }
+        if (showCategories) {
+            val entries = listOf(
+                Triple(2, categoryLabels[2], Icons.Filled.Person),
+                Triple(1, categoryLabels[1], Icons.Filled.Album),
+                Triple(0, categoryLabels[0], Icons.Filled.MusicNote),
+                Triple(3, categoryLabels[3], Icons.Filled.Category),
+                Triple(4, categoryLabels[4], Icons.Filled.Folder),
+                Triple(5, categoryLabels[5], Icons.Filled.History),
+            )
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                item {
+                    LibraryHomeRow(tr("播放列表", "Playlist"), Icons.AutoMirrored.Filled.QueueMusic, onOpenQueue)
+                }
+                items(entries.size) { index ->
+                    val (category, label, icon) = entries[index]
+                    LibraryHomeRow(label, icon) {
+                        tab = category
+                        detail = null
+                        selection = setOf()
+                        showCategories = false
+                    }
+                }
+            }
+            return@Column
         }
         androidx.compose.material3.OutlinedTextField(
             value = query,
@@ -160,14 +210,6 @@ fun MediaLibraryPage(
             var menuOpen by androidx.compose.runtime.remember {
                 androidx.compose.runtime.mutableStateOf(false)
             }
-            val categoryLabels = listOf(
-                tr("歌曲", "Songs"),
-                tr("专辑", "Albums"),
-                tr("艺术家", "Artists"),
-                tr("流派", "Genres"),
-                tr("文件夹", "Folders"),
-                tr("最近播放", "Recent"),
-            )
             androidx.compose.material3.OutlinedButton(onClick = { menuOpen = true }) {
                 Text(tr("分类：", "Category: ") + categoryLabels[tab])
                 Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
@@ -303,6 +345,22 @@ fun MediaLibraryPage(
             }
         }
     }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun LibraryHomeRow(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(label) },
+        leadingContent = { Icon(icon, contentDescription = null) },
+        trailingContent = { Icon(Icons.Filled.ChevronRight, contentDescription = null) },
+        modifier = Modifier.combinedClickable(onClick = onClick),
+    )
+    HorizontalDivider(thickness = 0.5.dp)
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)

@@ -115,6 +115,13 @@ prop.codec = \"编码\"\n\
 prop.channels = \"声道\"\n\
 prop.duration = \"时长\"\n\
 prop.path = \"路径\"\n\
+prop.album_artist = \"专辑艺术家\"\n\
+prop.date = \"日期\"\n\
+prop.disc = \"碟号\"\n\
+prop.track = \"曲号\"\n\
+prop.composer = \"作曲\"\n\
+prop.conductor = \"指挥\"\n\
+prop.performer = \"演奏者\"\n\
 # —— 错误/提示消息 ——\n\
 msg.scan_dir = \"正在扫描目录\"\n\
 msg.no_music = \"目录中无音乐文件\"\n\
@@ -143,6 +150,8 @@ theme.graywhite = \"灰白\"\n\
 theme.dimcolor = \"暗彩\"\n\
 msg.clear_confirm = \"再按一次 x 确认清空播放列表\"\n\
 msg.cleared = \"播放列表已清空\"\n\
+playlist.no_missing = \"没有发现失效路径\"\n\
+playlist.missing_removed = \"已移除失效路径\"\n\
 msg.bm_unknown_album = \"未知专辑\"\n\
 msg.cover_fail = \"封面解码失败（已跳过）\"\n\
 msg.engine_not_ready = \"音频引擎未就绪\"\n\
@@ -176,6 +185,8 @@ group.various = \"群星\"\n\
 group.unknown_artist = \"未知艺人\"\n\
 group.unknown_album = \"未知专辑\"\n\
 group.track_count = \"{}首\"\n\
+group.list_summary = \"共 {} 首 · {}\"\n\
+group.list_summary_filtered = \"匹配 {} / 共 {} 首 · {}\"\n\
 ",
   )
 }
@@ -445,18 +456,14 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 获取上次浏览目录；若为首次启动（None），回退到系统音乐目录或主目录。
+    /// 获取上次浏览目录；若为首次启动（None），回退到系统音乐目录。
     ///
+    /// 音乐目录的定位与回退见 `tuneux_commonx::default_music_dir`（三款产品同一口径）。
     /// 返回值保证非空（最坏回退到当前目录 "."），调用方无需再判空。
     pub fn effective_last_dir(&self) -> PathBuf {
-        if let Some(d) = &self.last_dir {
-            return d.clone();
-        }
-        // 优先用系统"音乐"目录（Windows/Mac/Linux 均有标准位置），
-        // 其次用户主目录，最后当前目录兜底。
-        dirs::audio_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
+        self.last_dir
+            .clone()
+            .unwrap_or_else(tuneux_commonx::default_music_dir)
     }
 }
 
@@ -566,6 +573,10 @@ const RESERVED_KEYS: &[&str] = &["q", "ctrl+c", "ctrl+s", "ctrl+o"];
 /// 文件损坏（存在但解析失败）时：先备份原文件为 `.corrupt.bak`，再锁死
 /// 本会话的保存入口——默认值只在内存兜底运行，绝不落盘覆写用户原文件。
 pub fn load() -> Config {
+    // 测试构建默认不读盘（测试隔离，见 commonx::persistence）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return Config::default();
+    }
     let path = config_path();
     let mut cfg = match load_from(&path) {
         Ok(cfg) => cfg,
@@ -623,6 +634,10 @@ fn load_from(path: &Path) -> ConfigResult<Config> {
 /// 程序退出流程；且运行期定期保存时 eprintln 会弄脏 raw-mode 屏幕。
 /// 损坏停写锁置位时（加载发现原文件损坏）整体跳过，见 [`load`]。
 pub fn save(cfg: &Config) {
+    // 测试构建默认不写盘（测试隔离，见 commonx::persistence）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return;
+    }
     let _ = save_to_if_unlocked(&config_path(), cfg, &CONFIG_SAVE_LOCKED);
 }
 
@@ -653,6 +668,10 @@ fn save_to(path: &Path, cfg: &Config) -> ConfigResult<()> {
 /// TUI raw 模式下被调用（App::new），损坏提示由调用方走 UI 通道，此处
 /// 不 eprintln（会弄脏备用屏）。
 pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
+    // 测试构建默认不读盘：各测试并行构造 App，读到的会是别的测试刚存下的状态。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return (PlaylistState::default(), LoadStatus::Missing);
+    }
     let path = playlist_state_path();
     if !path.exists() {
         return (PlaylistState::default(), LoadStatus::Missing);
@@ -675,6 +694,10 @@ pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
 /// 单个无法文本化的路径不再导致整份列表、断点与响度记录全部保存失败；
 /// 其它 IO 或序列化错误仍由调用方按原有非阻塞策略处理。
 pub fn save_playlist_state(state: &PlaylistState) -> ConfigResult<usize> {
+    // 测试构建默认不写盘（否则会把状态文件留在测试二进制旁边并污染并行测试）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return Ok(0);
+    }
     save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED)
 }
 

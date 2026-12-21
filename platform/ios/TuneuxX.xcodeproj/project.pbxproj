@@ -10,16 +10,25 @@
 		AA0000000000000000000017 /* TuneuxXApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* TuneuxXApp.swift */; };
 		AA0000000000000000000018 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* ContentView.swift */; };
 		AA0000000000000000000019 /* PlayerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* PlayerModel.swift */; };
-		AA0000000000000000000039 /* SystemMediaController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000038 /* SystemMediaController.swift */; };
-		AA0000000000000000000041 /* ProductViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000040 /* ProductViews.swift */; };
-		AA0000000000000000000043 /* QueueItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000042 /* QueueItem.swift */; };
-		AA0000000000000000000047 /* M3UPlaylistDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000046 /* M3UPlaylistDocument.swift */; };
 		AA0000000000000000000020 /* tuneux_ffilayerx.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000014 /* tuneux_ffilayerx.swift */; };
 		AA0000000000000000000021 /* stage0.wav in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000015 /* stage0.wav */; };
-		AA0000000000000000000031 /* tuneux-flac-16-44.flac in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000032 /* tuneux-flac-16-44.flac */; };
+		AA0000000000000000000031 /* ../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000032 /* ../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac */; };
 		AA0000000000000000000033 /* stage0.cue in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000034 /* stage0.cue */; };
 		AA0000000000000000000035 /* stage0.lrc in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000036 /* stage0.lrc */; };
+		AA0000000000000000000039 /* SystemMediaController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000038 /* SystemMediaController.swift */; };
+		AA0000000000000000000041 /* ProductViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000040 /* ProductViews.swift */; };
+		AA0000000000000000000067 /* TabletLayoutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000066 /* TabletLayoutView.swift */; };
+		AA0000000000000000000043 /* QueueItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000042 /* QueueItem.swift */; };
 		AA0000000000000000000045 /* queue-verification.cue in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000044 /* queue-verification.cue */; };
+		AA0000000000000000000047 /* M3UPlaylistDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000046 /* M3UPlaylistDocument.swift */; };
+		AA0000000000000000000048 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000049 /* Assets.xcassets */; };
+		AA000000000000000000004B /* BrandTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000004A /* BrandTheme.swift */; };
+		AA0000000000000000000050 /* libavformat.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000060 /* libavformat.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000051 /* libavcodec.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000061 /* libavcodec.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000052 /* libavutil.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000062 /* libavutil.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000053 /* libswresample.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000063 /* libswresample.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000054 /* tuneux_ffmpeg_bridge.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000064 /* tuneux_ffmpeg_bridge.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000055 /* ffmpeg in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000065 /* ffmpeg */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -27,18 +36,27 @@
 		AA0000000000000000000010 /* TuneuxXApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TuneuxXApp.swift; sourceTree = "<group>"; };
 		AA0000000000000000000011 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000012 /* PlayerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerModel.swift; sourceTree = "<group>"; };
-		AA0000000000000000000038 /* SystemMediaController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMediaController.swift; sourceTree = "<group>"; };
-		AA0000000000000000000040 /* ProductViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductViews.swift; sourceTree = "<group>"; };
-		AA0000000000000000000042 /* QueueItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueItem.swift; sourceTree = "<group>"; };
-		AA0000000000000000000046 /* M3UPlaylistDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M3UPlaylistDocument.swift; sourceTree = "<group>"; };
 		AA0000000000000000000013 /* TuneuxX-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "TuneuxX-Bridging-Header.h"; sourceTree = "<group>"; };
 		AA0000000000000000000014 /* tuneux_ffilayerx.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = tuneux_ffilayerx.swift; sourceTree = "<group>"; };
 		AA0000000000000000000015 /* stage0.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = stage0.wav; sourceTree = "<group>"; };
 		AA0000000000000000000016 /* libtuneux_ffilayerx.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libtuneux_ffilayerx.a; sourceTree = "<group>"; };
-		AA0000000000000000000032 /* tuneux-flac-16-44.flac */ = {isa = PBXFileReference; lastKnownFileType = file; path = "../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac"; sourceTree = "<group>"; };
+		AA0000000000000000000032 /* ../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac */ = {isa = PBXFileReference; lastKnownFileType = file; path = "../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac"; sourceTree = "<group>"; };
 		AA0000000000000000000034 /* stage0.cue */ = {isa = PBXFileReference; lastKnownFileType = text; path = stage0.cue; sourceTree = "<group>"; };
 		AA0000000000000000000036 /* stage0.lrc */ = {isa = PBXFileReference; lastKnownFileType = text; path = stage0.lrc; sourceTree = "<group>"; };
+		AA0000000000000000000038 /* SystemMediaController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMediaController.swift; sourceTree = "<group>"; };
+		AA0000000000000000000040 /* ProductViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductViews.swift; sourceTree = "<group>"; };
+		AA0000000000000000000066 /* TabletLayoutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabletLayoutView.swift; sourceTree = "<group>"; };
+		AA0000000000000000000042 /* QueueItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueItem.swift; sourceTree = "<group>"; };
 		AA0000000000000000000044 /* queue-verification.cue */ = {isa = PBXFileReference; lastKnownFileType = text; path = "queue-verification.cue"; sourceTree = "<group>"; };
+		AA0000000000000000000046 /* M3UPlaylistDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M3UPlaylistDocument.swift; sourceTree = "<group>"; };
+		AA0000000000000000000049 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA000000000000000000004A /* BrandTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrandTheme.swift; sourceTree = "<group>"; };
+		AA0000000000000000000060 /* libavformat.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/libavformat.xcframework; sourceTree = "<group>"; };
+		AA0000000000000000000061 /* libavcodec.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/libavcodec.xcframework; sourceTree = "<group>"; };
+		AA0000000000000000000062 /* libavutil.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/libavutil.xcframework; sourceTree = "<group>"; };
+		AA0000000000000000000063 /* libswresample.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/libswresample.xcframework; sourceTree = "<group>"; };
+		AA0000000000000000000064 /* tuneux_ffmpeg_bridge.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Frameworks/tuneux_ffmpeg_bridge.xcframework; sourceTree = "<group>"; };
+		AA0000000000000000000065 /* ffmpeg */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ffmpeg; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,10 +64,56 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000000000000000000050 /* libavformat.xcframework in Frameworks */,
+				AA0000000000000000000051 /* libavcodec.xcframework in Frameworks */,
+				AA0000000000000000000052 /* libavutil.xcframework in Frameworks */,
+				AA0000000000000000000053 /* libswresample.xcframework in Frameworks */,
+				AA0000000000000000000054 /* tuneux_ffmpeg_bridge.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA0000000000000000000056 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				AA0000000000000000000050 /* libavformat.xcframework in Frameworks */,
+				AA0000000000000000000051 /* libavcodec.xcframework in Frameworks */,
+				AA0000000000000000000052 /* libavutil.xcframework in Frameworks */,
+				AA0000000000000000000053 /* libswresample.xcframework in Frameworks */,
+				AA0000000000000000000054 /* tuneux_ffmpeg_bridge.xcframework in Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		AA0000000000000000000057 /* Sign FFmpeg Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/Frameworks/libavformat.xcframework",
+				"$(SRCROOT)/Frameworks/libavcodec.xcframework",
+				"$(SRCROOT)/Frameworks/libavutil.xcframework",
+				"$(SRCROOT)/Frameworks/libswresample.xcframework",
+				"$(SRCROOT)/Frameworks/tuneux_ffmpeg_bridge.xcframework",
+			);
+			name = "Sign FFmpeg Frameworks";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/ffmpeg-frameworks.stamp",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ \"${CODE_SIGNING_ALLOWED:-YES}\" = NO ]; then exit 0; fi\nif [ -z \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then exit 0; fi\nfor framework in libavformat libavcodec libavutil libswresample tuneux_ffmpeg_bridge; do\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none --generate-entitlement-der \"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/$framework.framework\"\ndone\nmkdir -p \"$DERIVED_FILE_DIR\"\ntouch \"$DERIVED_FILE_DIR/ffmpeg-frameworks.stamp\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXGroup section */
 		AA0000000000000000000004 = {
@@ -58,7 +122,13 @@
 				AA0000000000000000000006 /* TuneuxX */,
 				AA0000000000000000000007 /* Generated */,
 				AA0000000000000000000008 /* Resources */,
-				AA0000000000000000000009 /* Frameworks */,
+				AA0000000000000000000060 /* libavformat.xcframework */,
+				AA0000000000000000000061 /* libavcodec.xcframework */,
+				AA0000000000000000000062 /* libavutil.xcframework */,
+				AA0000000000000000000063 /* libswresample.xcframework */,
+				AA0000000000000000000064 /* tuneux_ffmpeg_bridge.xcframework */,
+				AA0000000000000000000049 /* Assets.xcassets */,
+				AA0000000000000000000009 /* Native/Simulator */,
 				AA0000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -79,6 +149,8 @@
 				AA0000000000000000000012 /* PlayerModel.swift */,
 				AA0000000000000000000038 /* SystemMediaController.swift */,
 				AA0000000000000000000040 /* ProductViews.swift */,
+				AA0000000000000000000066 /* TabletLayoutView.swift */,
+				AA000000000000000000004A /* BrandTheme.swift */,
 				AA0000000000000000000042 /* QueueItem.swift */,
 				AA0000000000000000000046 /* M3UPlaylistDocument.swift */,
 				AA0000000000000000000013 /* TuneuxX-Bridging-Header.h */,
@@ -98,15 +170,16 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000015 /* stage0.wav */,
-				AA0000000000000000000032 /* tuneux-flac-16-44.flac */,
+				AA0000000000000000000032 /* ../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac */,
 				AA0000000000000000000034 /* stage0.cue */,
 				AA0000000000000000000036 /* stage0.lrc */,
 				AA0000000000000000000044 /* queue-verification.cue */,
+				AA0000000000000000000065 /* ffmpeg */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
 		};
-		AA0000000000000000000009 /* Frameworks */ = {
+		AA0000000000000000000009 /* Native/Simulator */ = {
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000016 /* libtuneux_ffilayerx.a */,
@@ -123,6 +196,8 @@
 			buildPhases = (
 				AA0000000000000000000022 /* Sources */,
 				AA0000000000000000000023 /* Frameworks */,
+				AA0000000000000000000056 /* Embed Frameworks */,
+				AA0000000000000000000057 /* Sign FFmpeg Frameworks */,
 				AA0000000000000000000024 /* Resources */,
 			);
 			buildRules = (
@@ -173,10 +248,12 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000021 /* stage0.wav in Resources */,
-				AA0000000000000000000031 /* tuneux-flac-16-44.flac in Resources */,
+				AA0000000000000000000031 /* ../../harmony/entry/src/main/resources/rawfile/tuneux-flac-16-44.flac in Resources */,
 				AA0000000000000000000033 /* stage0.cue in Resources */,
 				AA0000000000000000000035 /* stage0.lrc in Resources */,
 				AA0000000000000000000045 /* queue-verification.cue in Resources */,
+				AA0000000000000000000048 /* Assets.xcassets in Resources */,
+				AA0000000000000000000055 /* ffmpeg in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -192,6 +269,8 @@
 				AA0000000000000000000019 /* PlayerModel.swift in Sources */,
 				AA0000000000000000000039 /* SystemMediaController.swift in Sources */,
 				AA0000000000000000000041 /* ProductViews.swift in Sources */,
+				AA0000000000000000000067 /* TabletLayoutView.swift in Sources */,
+				AA000000000000000000004B /* BrandTheme.swift in Sources */,
 				AA0000000000000000000043 /* QueueItem.swift in Sources */,
 				AA0000000000000000000047 /* M3UPlaylistDocument.swift in Sources */,
 				AA0000000000000000000020 /* tuneux_ffilayerx.swift in Sources */,
@@ -256,20 +335,23 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 7DP2PN55NT;
 				ENABLE_BITCODE = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = TuneuxX/Info.plist;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_UISupportsDocumentBrowser = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportsDocumentBrowser = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/Native/Simulator";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Native/Device";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(SRCROOT)/Native/Simulator";
+				FRAMEWORK_SEARCH_PATHS = "$(SRCROOT)/Frameworks";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"-ObjC",
@@ -306,20 +388,23 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 7DP2PN55NT;
 				ENABLE_BITCODE = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = TuneuxX/Info.plist;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_UISupportsDocumentBrowser = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportsDocumentBrowser = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/Native/Simulator";
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Native/Device";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "$(SRCROOT)/Native/Simulator";
+				FRAMEWORK_SEARCH_PATHS = "$(SRCROOT)/Frameworks";
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"-ObjC",

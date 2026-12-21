@@ -15,7 +15,7 @@ const RESULT_QUEUE_CAPACITY: usize = 64;
 
 /// 后台元数据读取池。
 pub struct MetadataPool {
-    req_tx: Sender<PathBuf>,
+    req_tx: Sender<(PathBuf, PendingTicket)>,
     res_rx: Receiver<(PathBuf, TrackMetadata)>,
     pending: Arc<AtomicUsize>,
 }
@@ -38,20 +38,18 @@ impl MetadataPool {
 
     /// 创建指定工人数的元数据池；0 按 1 处理。
     pub fn with_workers(workers: usize) -> Self {
-        let (req_tx, req_rx) = unbounded::<PathBuf>();
+        let (req_tx, req_rx) = unbounded::<(PathBuf, PendingTicket)>();
         let (res_tx, res_rx) = crossbeam_channel::bounded(RESULT_QUEUE_CAPACITY);
         let pending = Arc::new(AtomicUsize::new(0));
         for worker in 0..workers.max(1) {
             let req_rx = req_rx.clone();
             let res_tx = res_tx.clone();
-            let pending = pending.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("metadata-read-{worker}"))
                 .spawn(move || {
-                    while let Ok(path) = req_rx.recv() {
-                        let _guard = PendingGuard(&pending);
+                    while let Ok((path, _ticket)) = req_rx.recv() {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            TrackMetadata::from_file(&path)
+                            TrackMetadata::from_file_without_cover(&path)
                         }));
                         let mut metadata = result.unwrap_or_default();
                         metadata.cover = None;
@@ -59,8 +57,13 @@ impl MetadataPool {
                             break;
                         }
                     }
-                });
+                })
+                .inspect_err(|error| eprintln!("metadata-pool: worker spawn failed: {error}"));
         }
+        // 丢弃构造期本地副本：若全部工人 spawn 失败，req_rx 立刻断开，
+        // submit() 发送失败即自动归还 pending，不出现永久扫描中。
+        drop(req_rx);
+        drop(res_tx);
         Self {
             req_tx,
             res_rx,
@@ -70,10 +73,8 @@ impl MetadataPool {
 
     /// 提交一个路径；调用方负责按路径去重。
     pub fn submit(&self, path: PathBuf) {
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.req_tx.send(path).is_err() {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-        }
+        let ticket = PendingTicket::acquire(&self.pending);
+        let _ = self.req_tx.send((path, ticket));
     }
 
     /// 非阻塞取回一条结果；读取失败也返回默认元数据，避免中断整批回填。
@@ -92,9 +93,16 @@ impl MetadataPool {
     }
 }
 
-struct PendingGuard<'a>(&'a AtomicUsize);
+struct PendingTicket(Arc<AtomicUsize>);
 
-impl Drop for PendingGuard<'_> {
+impl PendingTicket {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for PendingTicket {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -129,6 +137,21 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+        assert!(pool.is_idle());
+    }
+
+    #[test]
+    fn disconnected_pool_releases_pending_immediately() {
+        let (req_tx, req_rx) = unbounded::<(PathBuf, PendingTicket)>();
+        let (_res_tx, res_rx) = crossbeam_channel::bounded(RESULT_QUEUE_CAPACITY);
+        drop(req_rx);
+        let pool = MetadataPool {
+            req_tx,
+            res_rx,
+            pending: Arc::new(AtomicUsize::new(0)),
+        };
+        pool.submit(PathBuf::from("/nonexistent/song.flac"));
+        assert_eq!(pool.pending(), 0, "通道断开时提交不得泄漏 pending");
         assert!(pool.is_idle());
     }
 }

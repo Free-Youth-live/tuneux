@@ -11,22 +11,11 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 
-use unicode_width::UnicodeWidthStr;
-
 use super::{draw_shadow, pal_style, panel_border};
 use crate::tui::app::App;
 use crate::tui::theme::Palette;
 use tuneux_corex as audio;
-
-/// 关于弹窗的像素字标（6 行 × 57 列，等宽已校验）。
-const LOGO: [&str; 6] = [
-    "████████╗ ██╗   ██╗ ███╗  ██╗ ███████╗ ██╗   ██╗ ██╗  ██╗",
-    "╚══██╔══╝ ██║   ██║ ████╗ ██║ ██╔════╝ ██║   ██║ ╚██╗██╔╝",
-    "   ██║    ██║   ██║ ██╔██╗██║ █████╗   ██║   ██║  ╚███╔╝ ",
-    "   ██║    ██║   ██║ ██║╚████║ ██╔══╝   ██║   ██║  ██╔██╗ ",
-    "   ██║    ╚██████╔╝ ██║ ╚███║ ███████╗ ╚██████╔╝ ██╔╝╚██╗",
-    "   ╚═╝     ╚═════╝  ╚═╝  ╚══╝ ╚══════╝  ╚═════╝  ╚═╝  ╚═╝",
-];
+use tuneux_mediax::metadata::PropertyRowKind;
 
 /// 皮肤选择器弹窗：按共享主题顺序排列，内置藏青位于第五位；
 /// 高亮项即时预览，当前生效项标 √；Enter 确认并持久化、Esc 取消恢复原样。
@@ -86,11 +75,8 @@ pub(super) fn draw_skin_picker(frame: &mut ratatui::Frame, area: Rect, app: &App
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// "关于"弹窗：居中显示像素字标、品牌全称、版本、插件自检、快捷键速查、
-/// 开源宣言与许可。由 `?` 键唤起，覆盖在主界面之上；任意键关闭。
-///
-/// 内容按可用高度分级裁剪（先砍字标，再砍速查）：小终端至少保留品牌、
-/// 许可与关闭提示。
+/// "关于"弹窗：居中显示品牌、版本、格式、离线承诺、开源依赖、许可与版权。
+/// 由 `?` 键唤起，覆盖在主界面之上；任意键关闭。
 pub(super) fn draw_about(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -98,10 +84,9 @@ pub(super) fn draw_about(
     pal: &Palette,
     _i18n: &tuneux_commonx::I18n,
 ) {
-    // 弹窗尺寸：宽度不超过 66 列，高度不超过 31 行（完整版内容 29 行——
-    // 含字标 6 行 + 空行 1；收尾的许可/版权行在窄终端会拆成两行，即 29 行的由来）。
+    // 与基础版同口径：宽度不超过 66 列，高度不超过 19 行。
     let box_w = area.width.min(66);
-    let box_h = area.height.min(31);
+    let box_h = area.height.min(19);
     let box_area = Rect {
         x: area.x + (area.width.saturating_sub(box_w)) / 2,
         y: area.y + (area.height.saturating_sub(box_h)) / 2,
@@ -121,120 +106,31 @@ pub(super) fn draw_about(
     frame.render_widget(block, box_area);
 
     let version = env!("CARGO_PKG_VERSION");
-    let h = inner.height as usize;
     let fg = pal_style(pal.fg, pal.bg);
     let dim = fg.add_modifier(Modifier::DIM);
     let accent = pal_style(pal.border, pal.bg).add_modifier(Modifier::BOLD);
-    let sep = |lines: &mut Vec<Line>| {
-        lines.push(Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            dim,
-        )))
-    };
-
-    // 插件自检标记：已加载 √，未加载 —。
-    let mark = |ok: bool| if ok { "√" } else { "—" };
-    let selfcheck = format!(
-        "{}：{} {}  {} {}  {} {}",
-        app.i18n.t("about.plugins_cat"),
-        app.i18n.t("panel.eq"),
-        mark(app.eq_plugin.is_some()),
-        app.i18n.t("panel.compressor"),
-        mark(app.comp_plugin.is_some()),
-        app.i18n.t("panel.skin"),
-        mark(!app.skins.is_empty())
-    );
-
-    let mut lines: Vec<Line> = Vec::new();
-    // 第一段：像素字标（终端足够高时）。阈值 = 完整内容行数（29），
-    // 保证"字标显示时其余内容必然放得下"。
-    if h >= 29 {
-        for l in LOGO {
-            lines.push(Line::from(Span::styled(l, accent)));
-        }
-        lines.push(Line::from(""));
-    }
-    // 品牌全称与版本（必备）。
-    // 注：tuneux-fx 是带连字符的产品名，按商标口径**不加** ™（只有裸名 tuneux 标）。
-    lines.push(Line::from(Span::styled(
-        app.i18n.t("about.brand").into_owned(),
-        accent,
-    )));
-    lines.push(Line::from(Span::styled(
-        format!("v{version} · {} · host ABI v1", app.i18n.t("about.tagline")),
-        fg,
-    )));
-    // 第二段：运行态（自检 + 格式）。
-    if h >= 12 {
-        lines.push(Line::from(""));
-        sep(&mut lines);
-        lines.push(Line::from(Span::styled(selfcheck, fg)));
-        lines.push(Line::from(Span::styled(app.i18n.t("about.formats"), fg)));
-    }
-    // 第三段：快捷键速查（与菜单项「关于 / 快捷键速查」名实相符）。
-    if h >= 16 {
-        sep(&mut lines);
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.keys1").into_owned(),
+    let lines = vec![
+        Line::from(Span::styled(app.i18n.t("about.brand"), accent)),
+        Line::from(Span::styled(
+            format!("v{version} · {} · host ABI v1", app.i18n.t("about.tagline")),
             fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.keys2").into_owned(),
-            fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.keys3").into_owned(),
-            fg,
-        )));
-    }
-    // 第四段：第三方开源库（高度充足时）。
-    if h >= 22 {
-        sep(&mut lines);
-        lines.push(Line::from(Span::styled(app.i18n.t("about.deps"), fg)));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.dep_audio").into_owned(),
-            fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.dep_ui").into_owned(),
-            fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.dep_common").into_owned(),
-            fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.dep_plugin").into_owned(),
-            fg,
-        )));
-        lines.push(Line::from(Span::styled(
-            app.i18n.t("about.dep_platform").into_owned(),
-            fg,
-        )));
-    }
-    // 收尾：商标行 + 许可/版权 + 关闭提示（各段均已按 Alignment::Center 居中）。
-    if h >= 12 {
-        sep(&mut lines);
-    }
-    lines.push(Line::from(Span::styled(
-        "tuneux™  不羁的青春®   FreeYouth®",
-        fg,
-    )));
-    // 许可 + 版权：合并后 58 列，弹窗最大内宽 64 列（66 减左右边框）——
-    // Paragraph 默认不换行、超宽直接截断，故按可用内宽决定合并还是拆三行。
-    let license = app.i18n.t("about.license").into_owned();
-    let copyright = app.i18n.t("about.copyright").into_owned();
-    let combined = format!("{license}{copyright}");
-    if UnicodeWidthStr::width(combined.as_str()) <= inner.width as usize {
-        lines.push(Line::from(Span::styled(combined, fg)));
-    } else {
-        lines.push(Line::from(Span::styled(license, fg)));
-        lines.push(Line::from(Span::styled(copyright, fg)));
-    }
-    lines.push(Line::from(Span::styled(
-        app.i18n.t("about.close").into_owned(),
-        dim,
-    )));
+        )),
+        Line::from(""),
+        Line::from(Span::styled(app.i18n.t("about.formats"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.offline"), fg)),
+        Line::from(""),
+        Line::from(Span::styled(app.i18n.t("about.license"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.deps"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.dep_audio"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.dep_ui"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.dep_common"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.dep_plugin"), fg)),
+        Line::from(Span::styled(app.i18n.t("about.dep_platform"), fg)),
+        Line::from(""),
+        Line::from(Span::styled(app.i18n.t("about.copyright"), fg)),
+        Line::from(""),
+        Line::from(Span::styled(app.i18n.t("about.close"), dim)),
+    ];
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
 }
 /// 均衡器面板：10 段增益显示、选中段反白；↑/↓ 调、←/→ 切、e 旁路、u 卸载/加载、Esc 关闭。
@@ -516,10 +412,12 @@ pub(super) fn draw_properties(
     pal: &Palette,
 ) {
     use ratatui::style::{Color, Modifier, Style};
-    use ratatui::text::{Line, Span};
+    use ratatui::text::Line;
     use ratatui::widgets::{Block, Borders, Paragraph};
     let box_w = area.width.min(64);
-    let box_h = area.height.min(15);
+    // 最多 14 行内容（标题 / 艺人 / 专辑 / 最多 7 行扩展标签 / 技术信息 / 时长 / 路径 /
+    // 关闭提示）+ 2 行边框；15 行时全标签曲目会把路径和提示挤掉。
+    let box_h = area.height.min(18);
     let box_area = Rect {
         x: area.x + (area.width.saturating_sub(box_w)) / 2,
         y: area.y + (area.height.saturating_sub(box_h)) / 2,
@@ -536,7 +434,6 @@ pub(super) fn draw_properties(
     frame.render_widget(block, box_area);
 
     let i18n = &app.i18n;
-    let w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     // 引擎回落（与基础版 / max 同口径）：FFmpeg 长尾曲目的元数据兜底
     // 记录缺技术字段时，以引擎实测源参数补缺。弹窗只针对当前播放曲目。
@@ -548,77 +445,29 @@ pub(super) fn draw_properties(
             .map(|md| md.overlaid_with_engine_params(Some(p))),
         None => app.current_metadata.clone(),
     };
+    // 行的文字与顺序由 mediax 统一给出（三产品逐字一致，含「标签: 值」分隔）；
+    // fx 只上色：曲名黄色加粗，技术 / 时长 / 路径暗灰。
+    let current_path = app
+        .playlist
+        .current_index()
+        .and_then(|index| app.playlist.items().get(index))
+        .map(|item| item.path.as_path());
     match &overlaid {
         None => lines.push(Line::styled(
             i18n.t("msg.empty").into_owned(),
             Style::default().fg(Color::DarkGray),
         )),
         Some(md) => {
-            let unknown = |k: &str| i18n.t(k).into_owned();
-            lines.push(Line::styled(
-                trunc_w(
-                    &md.title
-                        .clone()
-                        .unwrap_or_else(|| unknown("metadata.unknown_title")),
-                    w,
-                ),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            lines.push(Line::from(Span::raw(format!(
-                "{}{}",
-                i18n.t("metadata.artist_label"),
-                trunc_w(
-                    &md.artist
-                        .clone()
-                        .unwrap_or_else(|| unknown("metadata.unknown_artist")),
-                    w
-                )
-            ))));
-            lines.push(Line::from(Span::raw(format!(
-                "{}{}",
-                i18n.t("metadata.album_label"),
-                trunc_w(
-                    &md.album
-                        .clone()
-                        .unwrap_or_else(|| unknown("metadata.unknown_album")),
-                    w
-                )
-            ))));
-            let tech = format!(
-                "{} {} · {} · {} · {} · {} {}",
-                i18n.t("prop.codec"),
-                md.codec.as_deref().unwrap_or(&i18n.t("msg.unknown_format")),
-                md.bitrate_label(),
-                md.sample_rate_label(),
-                md.bits_label(),
-                i18n.t("prop.channels"),
-                md.channels.unwrap_or(0),
-            );
-            lines.push(Line::styled(
-                trunc_w(&tech, w),
-                Style::default().fg(Color::DarkGray),
-            ));
-            let dur = md
-                .duration
-                .map(super::fmt_time)
-                .unwrap_or_else(|| "??:??".into());
-            lines.push(Line::styled(
-                format!("{}{}", i18n.t("prop.duration"), dur),
-                Style::default().fg(Color::DarkGray),
-            ));
-            if let Some(idx) = app.playlist.current_index() {
-                if let Some(it) = app.playlist.items().get(idx) {
-                    lines.push(Line::styled(
-                        format!(
-                            "{}{}",
-                            i18n.t("prop.path"),
-                            trunc_w(&it.path.display().to_string(), w)
-                        ),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
+            let w = inner.width as usize;
+            for row in md.property_rows(current_path, |k| i18n.t(k).into_owned()) {
+                let style = match row.kind {
+                    PropertyRowKind::Title => Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    PropertyRowKind::Tag => Style::default(),
+                    _ => Style::default().fg(Color::DarkGray),
+                };
+                lines.push(Line::styled(trunc_w(&row.text, w), style));
             }
         }
     }
@@ -731,6 +580,142 @@ pub(super) fn draw_bookmarks(frame: &mut ratatui::Frame, area: Rect, app: &App, 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// 文件/文件夹选择弹窗：目录导航与多选状态来自 commonx，颜色和边框取当前皮肤。
+pub(super) fn draw_file_picker(frame: &mut ratatui::Frame, area: Rect, app: &App, pal: &Palette) {
+    use tuneux_commonx::file_picker::FilePickerMode;
+
+    let Some(picker) = app.file_picker.as_ref() else {
+        return;
+    };
+    let box_w = area.width.min(92);
+    let box_h = area
+        .height
+        .min((crate::tui::app::file_picker::VISIBLE_ROWS + 6) as u16);
+    let box_area = Rect {
+        x: area.x + (area.width.saturating_sub(box_w)) / 2,
+        y: area.y + (area.height.saturating_sub(box_h)) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    draw_shadow(frame, box_area);
+    frame.render_widget(Clear, box_area);
+    let title = match picker.mode() {
+        FilePickerMode::Files => app.i18n.t("menu.add_files"),
+        FilePickerMode::Folder => app.i18n.t("menu.add_folder"),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(pal.border_type)
+        .border_style(panel_border(pal, true))
+        .title(format!(" {title} "))
+        .style(pal_style(None, pal.bg));
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    app.file_picker_list_rect.set(Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(2),
+        width: inner.width,
+        height: inner
+            .height
+            .saturating_sub(3)
+            .min(crate::tui::app::file_picker::VISIBLE_ROWS as u16)
+            .max(1),
+    });
+
+    let fg = pal_style(pal.fg, pal.bg);
+    let dim = fg.add_modifier(Modifier::DIM);
+    let accent = pal_style(pal.fkey_num.or(pal.border), pal.bg).add_modifier(Modifier::BOLD);
+    let current_style = match (pal.menu_bg, pal.menu_fg) {
+        (Some(bg), Some(fg)) => pal_style(Some(fg), Some(bg)),
+        _ => pal_style(pal.bg, pal.fg),
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    let path = trunc_w(picker.path_input(), inner.width.saturating_sub(10) as usize);
+    let path_prefix = if app.file_picker_path_edit {
+        "路径 > "
+    } else {
+        "路径："
+    };
+    lines.push(Line::from(Span::styled(
+        format!("{path_prefix}{path}"),
+        if app.file_picker_path_edit {
+            accent
+        } else {
+            fg
+        },
+    )));
+    let detail = if picker.mode() == FilePickerMode::Files {
+        format!(
+            "{}：{} · p {}",
+            app.i18n.t("picker.selected_count"),
+            picker.selection_count(),
+            app.i18n.t("picker.edit_path")
+        )
+    } else {
+        format!(
+            "Enter {} · p {}",
+            app.i18n.t("picker.add_this_folder"),
+            app.i18n.t("picker.edit_path")
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        trunc_w(&detail, inner.width as usize),
+        dim,
+    )));
+    let selected = picker.selected();
+    let visible = app.file_picker_list_rect.get().height as usize;
+    for (index, entry) in picker
+        .entries()
+        .iter()
+        .enumerate()
+        .skip(picker.scroll())
+        .take(visible)
+    {
+        let checked = picker.mode() == FilePickerMode::Files
+            && !entry.is_dir()
+            && picker.is_selected(entry.path());
+        let cursor = if index == selected { "▶ " } else { "  " };
+        let mark = if entry.is_dir() {
+            "[目录]"
+        } else if checked {
+            "[√]"
+        } else {
+            "[ ]"
+        };
+        let style = if index == selected {
+            current_style
+        } else if checked || entry.is_dir() {
+            accent
+        } else {
+            fg
+        };
+        lines.push(Line::from(Span::styled(
+            trunc_w(
+                &format!("{cursor}{mark} {}", entry.name()),
+                inner.width as usize,
+            ),
+            style,
+        )));
+    }
+    if let Some(error) = picker.last_error() {
+        lines.push(Line::from(Span::styled(
+            trunc_w(error, inner.width as usize),
+            pal_style(pal.level_high, pal.bg),
+        )));
+    } else {
+        let hint = if picker.mode() == FilePickerMode::Folder {
+            app.i18n.t("picker.folder_hint")
+        } else {
+            app.i18n.t("picker.files_hint")
+        };
+        lines.push(Line::from(Span::styled(
+            trunc_w(&hint, inner.width as usize),
+            dim,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 /// 插件管理页（只读）：plugins/ 目录扫描结果 + 类型 + 加载状态；
 /// 页内 u 重载已装插件、Esc 关闭。空态显示目录路径与装载方式提示。
 pub(super) fn draw_plugin_manager(
@@ -800,4 +785,227 @@ pub(super) fn draw_plugin_manager(
         dim,
     )));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 最近记录与播放列表管理弹窗；使用当前皮肤的边框、反白与强调色。
+pub(super) fn draw_menu_dialog(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    app: &App,
+    pal: &Palette,
+    config: &crate::config::Config,
+) {
+    use crate::tui::app::menu_dialog::MenuDialogKind;
+
+    let Some(dialog) = app.menu_dialog.as_ref() else {
+        return;
+    };
+    let playlists = app.ordered_playlists(config);
+    let title = match dialog.kind {
+        MenuDialogKind::RecentFiles => app.i18n.t("menu.recent_files"),
+        MenuDialogKind::RecentFolders => app.i18n.t("menu.recent_folders"),
+        MenuDialogKind::RecentPlaylists => app.i18n.t("menu.recent_playlists"),
+        MenuDialogKind::RenamePlaylist => app.i18n.t("menu.rename_playlist"),
+    };
+    let box_w = area.width.min(92);
+    let box_h = area
+        .height
+        .min((crate::tui::app::file_picker::VISIBLE_ROWS + 6) as u16);
+    let box_area = Rect {
+        x: area.x + (area.width.saturating_sub(box_w)) / 2,
+        y: area.y + (area.height.saturating_sub(box_h)) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    draw_shadow(frame, box_area);
+    frame.render_widget(Clear, box_area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(pal.border_type)
+        .border_style(panel_border(pal, true))
+        .title(format!(" {title} "))
+        .style(pal_style(None, pal.bg));
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    app.menu_dialog_list_rect.set(Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(1),
+        width: inner.width,
+        height: inner
+            .height
+            .saturating_sub(2)
+            .min(crate::tui::app::file_picker::VISIBLE_ROWS as u16)
+            .max(1),
+    });
+
+    let fg = pal_style(pal.fg, pal.bg);
+    let dim = fg.add_modifier(Modifier::DIM);
+    let accent = pal_style(pal.fkey_num.or(pal.border), pal.bg).add_modifier(Modifier::BOLD);
+    let current_style = match (pal.menu_bg, pal.menu_fg) {
+        (Some(bg), Some(fg)) => pal_style(Some(fg), Some(bg)),
+        _ => pal_style(pal.bg, pal.fg),
+    };
+    let mut lines = Vec::new();
+    if dialog.kind == MenuDialogKind::RenamePlaylist {
+        lines.push(Line::from(Span::styled(
+            trunc_w(&dialog.input, inner.width.saturating_sub(2) as usize),
+            accent,
+        )));
+        lines.push(Line::from(Span::styled(
+            trunc_w(&app.i18n.t("playlist.rename_hint"), inner.width as usize),
+            dim,
+        )));
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
+    let entries: Vec<String> = match dialog.kind {
+        MenuDialogKind::RecentFiles => config
+            .recent_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        MenuDialogKind::RecentFolders => config
+            .recent_folders
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        _ => playlists
+            .iter()
+            .map(|(name, index)| {
+                let mark = if *index == app.playlist_state.active {
+                    "√ "
+                } else {
+                    ""
+                };
+                format!("{mark}{name}")
+            })
+            .collect(),
+    };
+    lines.push(Line::from(Span::styled(app.i18n.t("recent.hint"), dim)));
+    if entries.is_empty() {
+        lines.push(Line::from(Span::styled(app.i18n.t("recent.empty"), dim)));
+    }
+    let start = dialog
+        .selected
+        .saturating_sub(crate::tui::app::file_picker::VISIBLE_ROWS - 1);
+    for (index, label) in entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(app.menu_dialog_list_rect.get().height as usize)
+    {
+        let cursor = if index == dialog.selected {
+            "▶ "
+        } else {
+            "  "
+        };
+        let style = if index == dialog.selected {
+            current_style
+        } else {
+            fg
+        };
+        lines.push(Line::from(Span::styled(
+            trunc_w(&format!("{cursor}{label}"), inner.width as usize),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_uses_common_content_and_centers_popup() {
+        let config = crate::config::Config::default();
+        let app = App::new_without_audio(&config);
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("测试终端");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_about(frame, area, &app, &Palette::default(), &app.i18n);
+            })
+            .expect("绘制关于");
+        let backend = terminal.backend();
+        let text = backend
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<String>();
+        for expected in [
+            "tuneux-fx·FreeYouth",
+            "hostABIv1",
+            "纯离线·不收集任何数据",
+            "基于以下开源项目构建",
+            "©不羁的青春（FreeYouth）",
+            "按任意键关闭",
+        ] {
+            assert!(
+                text.contains(expected),
+                "关于缺少统一内容：{expected}\n{text}"
+            );
+        }
+        assert_ne!(
+            backend.buffer().cell((17, 5)).expect("边框坐标").symbol(),
+            " ",
+            "左上边框应居中"
+        );
+    }
+
+    /// 把属性弹窗画到 100×24 的测试后端，返回去掉空白的整屏文本。
+    fn rendered(app: &App) -> String {
+        tuneux_displayx::render_compact_text(100, 24, |frame| {
+            draw_properties(
+                frame,
+                ratatui::layout::Rect::new(0, 0, 100, 24),
+                app,
+                &crate::tui::theme::Palette::default(),
+            )
+        })
+        .expect("fx 属性弹窗应可绘制")
+    }
+
+    /// 属性弹窗画出 mediax 给出的扩展标签行，格式是三端统一的「标签: 值」
+    ///（此前 fx 把标签与值直接连成「歌手甲 / ArtistThe Band」）；与艺人相同的
+    /// 演奏者不单列；标签齐全时路径行仍画得出来。行的取舍与取值本身由 mediax
+    /// 的 `extra_tag_rows` 单测覆盖，这里只验接入。
+    #[test]
+    fn properties_popup_draws_extra_tag_rows() {
+        let md = tuneux_mediax::metadata::TrackMetadata {
+            artist: Some("甲".into()),
+            performer: Some("甲".into()),
+            date: Some("2001-05-03".into()),
+            composer: Some("巴赫".into()),
+            ..Default::default()
+        };
+        let track = crate::playlist::PlaylistItem {
+            path: std::path::PathBuf::from("/x.dsf"),
+            album: None,
+            track_number: None,
+            cue: None,
+        };
+        let mut app = App::new_without_audio(&crate::config::Config::default());
+        app.current_metadata = Some(md);
+        app.playlist.add(track);
+        app.playlist.set_current(0);
+        let text = rendered(&app);
+        for expected in ["歌手:甲", "日期:2001-05-03", "作曲:巴赫", "路径:/x.dsf"] {
+            assert!(
+                text.contains(expected),
+                "属性行应为「标签: 值」：{expected:?}\n{text}"
+            );
+        }
+        assert!(!text.contains("演奏者"), "演奏者与艺人相同，不单列：{text}");
+        // 属性行请求的键必须在 fx 的中文表里——缺键会原样显示键名，而守卫只查
+        // 「英文表 ⊇ 中文表」这一向。
+        for key in tuneux_mediax::metadata::PROPERTY_ROW_KEYS {
+            assert_ne!(app.i18n.t(key), *key, "fx 中文表缺键 {key}");
+        }
+    }
 }

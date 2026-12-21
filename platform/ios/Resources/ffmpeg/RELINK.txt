@@ -1,0 +1,11 @@
+FFmpeg replacement, relinking and re-signing
+
+1. Obtain the exact FFmpeg source and its SHA-256 from NOTICE.txt and VERSIONS.txt.
+2. Modify or replace the FFmpeg source, then run platform/ios/build-ffmpeg.sh from the corresponding tuneux source tree.
+3. The script builds separate dynamic XCFrameworks in platform/ios/Frameworks and writes the exact configure inputs to VERSIONS.txt. The upstream source is unmodified unless changes.diff says otherwise.
+4. Replace the generated XCFrameworks in the TuneuxX Xcode project, keep Embed & Sign enabled, and rebuild the app with your own Apple Development team. Apple does not permit replacing frameworks inside an already installed signed app directly.
+5. The corresponding tuneux source, C bridge and this build script together form the application-side relink materials. No static FFmpeg objects are hidden in the Rust library.
+6. LGPL rights apply to the recipient. Do not add a prohibition against reverse engineering or relinking for debugging FFmpeg modifications.
+
+Source archive: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Source archive SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e

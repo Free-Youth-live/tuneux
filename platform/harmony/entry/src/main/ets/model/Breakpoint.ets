@@ -88,3 +88,25 @@ export function navAtSide(bp: Breakpoint): boolean {
 export function isWide(bp: Breakpoint): boolean {
   return bp === 'lg' || bp === 'xl';
 }
+
+/** 平板 / 大折叠横屏判定（提案 `20261220_004` §四）：窗口横向、短边 ≥600vp、宽 ≥700vp。 */
+export function tabletLandscape(width: number, height: number): boolean {
+  return width > height && Math.min(width, height) >= 600 && width >= 700;
+}
+
+/** 按窗口宽度取断点，切点与 GridRow.breakpoints 一致。 */
+export function breakpointForWidth(width: number): Breakpoint {
+  if (width >= 1440) {
+    return 'xl';
+  }
+  if (width >= 840) {
+    return 'lg';
+  }
+  if (width >= 600) {
+    return 'md';
+  }
+  if (width >= 320) {
+    return 'sm';
+  }
+  return 'xs';
+}

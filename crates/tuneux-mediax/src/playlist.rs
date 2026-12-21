@@ -14,8 +14,14 @@
 //!
 //! # 数据模型
 //!
-//! `items` 按**插入序**存储（这是播放序），`display_order()` 返回**显示序**
-//! 索引（按专辑-曲序排序）。这样避免插入时排序破坏 current/history 索引。
+//! `items` 按**插入序**存储——这是索引基准（`current` / `history` / 持久化都用它），
+//! **不是播放序**。顺序播放（`next` / `prev` / 预取）一律走 `display_order()`：
+//! 排序后的显示序（现为专辑、曲号、路径），平铺与分组视图用同一个顺序。
+//! 这样插入新条目不改动已有索引；显示序在列表变更时惰性重算。
+//!
+//! （2026-12-20 更正：此前这里写「插入序是播放序，next / prev 都用它」，与实现不符——
+//! 实现自建库首个业务提交起即为显示序，手册所述「加入后按专辑 - 曲序自动排序」亦与
+//! 实现一致；见 docs `20261219_002` 第 9 点、012 T207。）
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -154,6 +160,8 @@ pub struct PlaylistCore {
     /// 已播历史（最近的在末尾），用于 shuffle 模式下的 prev 撤回。
     history: Vec<usize>,
     shuffle: ShuffleMode,
+    /// 产品层注入的候选索引；None 表示全列表。
+    scope: Option<Vec<usize>>,
     rng: SplitMix64,
     /// 显示序缓存：`display_order()` 的结果，列表变更时置 None 失效。
     display_order_cache: std::cell::RefCell<Option<Vec<usize>>>,
@@ -173,6 +181,7 @@ impl PlaylistCore {
             current: None,
             history: Vec::new(),
             shuffle: ShuffleMode::Off,
+            scope: None,
             rng: SplitMix64::new(),
             display_order_cache: std::cell::RefCell::new(None),
         }
@@ -199,6 +208,7 @@ impl PlaylistCore {
             current: None,
             history: Vec::new(),
             shuffle: ShuffleMode::Off,
+            scope: None,
             rng: SplitMix64::with_seed(seed),
             display_order_cache: std::cell::RefCell::new(None),
         }
@@ -258,6 +268,7 @@ impl PlaylistCore {
         self.items.clear();
         self.current = None;
         self.history.clear();
+        self.scope = None;
         self.invalidate_display_order();
     }
 
@@ -343,9 +354,29 @@ impl PlaylistCore {
             return;
         }
         self.shuffle = mode;
+        self.scope = None;
         if mode.is_on() {
             self.history.clear();
         }
+    }
+
+    /// 当前随机候选范围；None 表示全列表。
+    pub fn shuffle_scope(&self) -> Option<&[usize]> {
+        self.scope.as_deref()
+    }
+
+    /// 注入排序去重后的候选索引；集合变化时清空撤回历史。
+    pub fn set_shuffle_scope(&mut self, scope: Option<Vec<usize>>) {
+        let mut scope = scope;
+        if let Some(indices) = &mut scope {
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        self.history.clear();
     }
 
     /// 跳到指定项（用户手动点选）。失败（越界）返回 false。
@@ -495,7 +526,7 @@ impl PlaylistCore {
         *self.display_order_cache.borrow_mut() = None;
     }
 
-    /// 计算显示序：按 (album, track_number) 排序，无专辑的项排末尾。
+    /// 计算显示序：按 (album, track_number, path) 排序，无专辑的项排末尾。
     /// 返回 indices 数组（插入序索引保持不变）。
     ///
     /// 缓存未变更时免重新排序，但仍会克隆索引数组；调用方应避免逐行重复调用。
@@ -566,7 +597,13 @@ impl PlaylistCore {
     /// 真随机：全体（除当前曲）均匀抽取；一轮播完不清袋——连续两抽可能同曲。
     fn pick_true_random(&mut self) -> Option<usize> {
         let cands: Vec<usize> = (0..self.items.len())
-            .filter(|i| Some(*i) != self.current)
+            .filter(|i| {
+                Some(*i) != self.current
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_none_or(|scope| scope.binary_search(i).is_ok())
+            })
             .collect();
         if cands.is_empty() {
             None
@@ -677,7 +714,14 @@ impl PlaylistCore {
 
     fn pick_random_unplayed(&mut self) -> Option<usize> {
         let unplayed: Vec<usize> = (0..self.items.len())
-            .filter(|i| Some(*i) != self.current && !self.history.contains(i))
+            .filter(|i| {
+                Some(*i) != self.current
+                    && !self.history.contains(i)
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_none_or(|scope| scope.binary_search(i).is_ok())
+            })
             .collect();
         if unplayed.is_empty() {
             None
@@ -1042,5 +1086,41 @@ mod tests {
             NavOutcome::End,
             "历史清空后 prev 无撤回"
         );
+    }
+
+    #[test]
+    fn scoped_true_random_never_leaves_injected_indices() {
+        let mut p = PlaylistCore::new_with_seed(42);
+        for i in 0..5 {
+            p.add(item(None, None, &format!("/{i}.mp3")));
+        }
+        p.jump_to(0);
+        p.set_shuffle_mode(ShuffleMode::TrueRandom);
+        p.set_shuffle_scope(Some(vec![3, 1, 3, 1]));
+        assert_eq!(p.shuffle_scope(), Some(&[1, 3][..]));
+        for _ in 0..24 {
+            let NavOutcome::Switch(index) = p.next(RepeatMode::Off) else {
+                panic!("范围内必须始终有候选");
+            };
+            assert!(index == 1 || index == 3, "抽到了范围外条目 {index}");
+        }
+    }
+
+    #[test]
+    fn changing_shuffle_mode_and_scope_resets_old_state() {
+        let mut p = PlaylistCore::new_with_seed(7);
+        for i in 0..3 {
+            p.add(item(None, None, &format!("/{i}.mp3")));
+        }
+        p.jump_to(0);
+        p.set_shuffle_mode(ShuffleMode::TrueRandom);
+        p.set_shuffle_scope(Some(vec![1]));
+        let _ = p.next(RepeatMode::Off);
+        p.set_shuffle_scope(Some(vec![2]));
+        assert_eq!(p.prev(RepeatMode::Off), NavOutcome::End);
+        p.set_shuffle_mode(ShuffleMode::Tracks);
+        assert_eq!(p.shuffle_scope(), None);
+        p.set_shuffle_scope(Some(Vec::new()));
+        assert_eq!(p.next(RepeatMode::Off), NavOutcome::End);
     }
 }

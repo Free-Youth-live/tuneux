@@ -73,6 +73,10 @@ object LibraryStore {
     fun replaceMediaItems(context: android.content.Context, paths: List<String>) {
         val others = _items.value.filterNot { it.startsWith("content://media/") }
         _items.value = (others + paths).distinct()
+        synchronized(this) {
+            scannedItems.clear()
+            scannedItems.addAll(paths)
+        }
         scheduleSave(context)
     }
 
@@ -152,6 +156,13 @@ object LibraryStore {
     private val probing = mutableSetOf<String>()
     private val coverProbing = mutableSetOf<String>()
 
+    /// 由系统媒体库扫描直接给出的条目：系统对缺失标签会合成 `<unknown>` 或以目录名充当专辑，
+    /// 这些不是文件内部信息；此类条目即使已有元数据也探测一次，换成内部标签。
+    private val scannedItems = mutableSetOf<String>()
+
+    /// 已完成过标签探测的条目（每个进程内不重复探测）。
+    private val probedItems = mutableSetOf<String>()
+
     /// 固定小线程池：避免千曲级列表每首各起一个线程（线程爆炸/调度抖动）。
     private val executor = java.util.concurrent.Executors.newFixedThreadPool(3)
 
@@ -162,34 +173,93 @@ object LibraryStore {
     val genres = MutableStateFlow<Map<String, String>>(emptyMap())
 
     /// 直接写入一批元数据（MediaStore 游标来源，免探测）。
+    /// 若条目此前已探测过（探测先于扫描到达），按「内部标签优先」合并而不是用系统值覆盖。
     fun putAll(meta: Map<String, TrackMetadata>) {
-        _metadata.update { it + meta }
+        _metadata.update { current ->
+            current + meta.mapValues { (item, provided) ->
+                val probed = current[item]
+                if (probed != null && synchronized(this) { item in probedItems }) {
+                    mergeScanned(provided, probed)
+                } else {
+                    provided
+                }
+            }
+        }
     }
 
     @Synchronized
     fun ensure(item: String) {
-        if (_metadata.value.containsKey(item) || probing.contains(item)) return
+        if (probing.contains(item) || probedItems.contains(item)) return
+        // CUE 分轨不是真实文件，probeTrack 读不到：直接用分轨编码内的标签建元数据映射
+        // （与正在播放页同源），否则播放列表艺人列、专辑组头与标题过滤全部落空。
+        val cue = CueLoader.parseEntry(item)
+        if (cue != null) {
+            _metadata.update { current ->
+                if (current.containsKey(item)) {
+                    current
+                } else {
+                    current + (item to TrackMetadata(
+                        title = cue.title,
+                        artist = cue.performer ?: cue.albumPerformer,
+                        album = cue.albumTitle,
+                        trackNumber = cue.trackNumber?.toUInt(),
+                        durationS = cue.endSecs?.let { it - cue.startSecs },
+                        sampleRate = null,
+                        channels = null,
+                        bitsPerSample = null,
+                        codecName = null,
+                    ))
+                }
+            }
+            probedItems.add(item)
+            return
+        }
+        if (item !in scannedItems && _metadata.value.containsKey(item)) return
         probing.add(item)
         executor.execute {
+            val context = EngineHolder.appContext
             val result = runCatching {
                 if (item.startsWith("content://")) {
-                    val context = EngineHolder.appContext
                     val pfd = context?.contentResolver?.openFileDescriptor(
                         android.net.Uri.parse(item),
                         "r",
                     )
-                    val hint = displayNames.value[item] ?: item.substringAfterLast('/')
+                    val hint = MediaNames.fromItem(context, item)
                     pfd?.detachFd()?.let { fd -> probeTrackFd(fd, hint) }
                 } else {
                     probeTrack(item)
                 }
             }.getOrNull()
             if (result != null) {
-                _metadata.update { it + (item to result) }
+                // 已有元数据优先，探测只补缺失项：无标签文件探测出的标题 / 艺人 / 专辑为空，
+                // 晚到的探测结果若覆盖标签预读，会让该条目按标题搜不到。
+                // 例外是系统媒体库直接给出的条目：系统对缺失标签会合成 <unknown> 或以目录名
+                // 充当专辑，这些不是文件内部信息，探测到位后一律换成内部标签（没有则留空）。
+                _metadata.update { current ->
+                    val existing = current[item]
+                    // 以结果写回时的来源判定为准：冷启动时探测可能先于系统媒体库扫描排队，
+                    // 排队那一刻还不知道它是系统条目。
+                    val fromScan = synchronized(this) { item in scannedItems }
+                    when {
+                        existing == null -> current + (item to result)
+                        !fromScan -> current
+                        else -> current + (item to mergeScanned(existing, result))
+                    }
+                }
             }
-            synchronized(this) { probing.remove(item) }
+            synchronized(this) {
+                probing.remove(item)
+                probedItems.add(item)
+            }
         }
     }
+
+    /// 系统媒体库条目以文件内部标签为准：标题空时回退系统给出的标题（即文件名），
+    /// 时长以探测值为先、缺失时沿用系统索引值。
+    private fun mergeScanned(provided: TrackMetadata, probed: TrackMetadata): TrackMetadata = probed.copy(
+        title = probed.title?.takeIf { it.isNotBlank() } ?: provided.title,
+        durationS = probed.durationS?.takeIf { it > 0.0 } ?: provided.durationS,
+    )
 
     /// 按显示尺寸采样解码封面：列表封面只需约 256px，整尺寸解码会为每张
     /// 封面分配数 MB（大库滑过即 OOM）。

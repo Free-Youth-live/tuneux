@@ -11,6 +11,9 @@ struct QueueItem: Identifiable, Codable, Hashable, Sendable {
     let startSecs: Double
     let endSecs: Double?
     let scopeBookmark: Data?
+    /// 音频实际所在目录的书签：跨目录 CUE（FILE ../）超出 CUE 目录授权时，
+    /// 与 scopeBookmark 一并恢复访问；旧持久化状态无此字段时按 nil 解码。
+    let audioScopeBookmark: Data? = nil
     let sourcePath: String?
 
     var isCue: Bool { cueIndex != nil }

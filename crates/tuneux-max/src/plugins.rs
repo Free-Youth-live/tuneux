@@ -314,9 +314,6 @@ mod tests {
         for stem in ["皮肤-磷光绿", "皮肤-黑白"] {
             assert!(stem.starts_with("皮肤-"));
         }
-        for stem in ["可视化-能量条", "可视化-频谱瀑布"] {
-            assert!(stem.starts_with("可视化-"));
-        }
         assert!(!("compressor".starts_with("皮肤-")));
     }
 

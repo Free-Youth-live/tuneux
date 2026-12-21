@@ -105,7 +105,8 @@ pub const OFFICIAL_PUBKEY: [u8; 32] = [
 /// `verify` 不拒绝小阶（弱）公钥——攻击者可自选弱公钥（如单位元编码
 /// `01 00..00`），对任意消息存在与私钥无关的合法签名（取任意 S，令
 /// R = S·B）。这使「已签名·作者未知」三态可被无密钥者骗取。严格模式
-/// 同时拒绝非规范签名与非规范公钥编码。
+/// 拒绝弱公钥与非规范签名 R；公钥编码是否规范由 `from_bytes` 的解码契约
+/// 决定，不能把它误写成额外的 canonical 校验。
 pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(public_key) else {
         return false;
@@ -118,11 +119,32 @@ pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 
         .is_ok()
 }
 
+/// v3 签名消息：域 + id 长度 + id + manifest 长度 + manifest + wasm 长度 + wasm。
+/// 长度统一使用 u64 小端，避免任意两段边界被重新划分后得到相同字节串。
+pub fn signed_message(plugin_id: &str, manifest_bytes: &[u8], wasm_bytes: &[u8]) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"tuneux.plugin.signature.v3\0";
+    let mut message = Vec::with_capacity(
+        DOMAIN
+            .len()
+            .saturating_add(24)
+            .saturating_add(plugin_id.len())
+            .saturating_add(manifest_bytes.len())
+            .saturating_add(wasm_bytes.len()),
+    );
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(&(plugin_id.len() as u64).to_le_bytes());
+    message.extend_from_slice(plugin_id.as_bytes());
+    message.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+    message.extend_from_slice(manifest_bytes);
+    message.extend_from_slice(&(wasm_bytes.len() as u64).to_le_bytes());
+    message.extend_from_slice(wasm_bytes);
+    message
+}
+
 /// 由「是否命中官方公钥 / 是否验签通过」判定信任三态。
 ///
-/// - 签名消息 = 插件 id ‖ manifest 字节 ‖ wasm 字节（v2：绑定身份 + 能力面 + 代码）；
-/// - **已修复（签名规格 v2）**：能力清单（manifest）已纳入签名消息，清单篡改会导致验签失败；
-///   改动后需重签全部第一方插件 .sig。
+/// - 签名消息 = 协议域 + 各段 u64 长度 + 插件 id + manifest + wasm（v3，边界明确）；
+/// - **规格升级**：v2 的裸拼接消息不再接受；全部第一方插件必须用同一编码重签。
 /// - 官方公钥命中且验签通过 → [`Tristate::Trusted`]；
 /// - 验签通过但作者非官方 → [`Tristate::SignedUnknown`]；
 /// - 无签名 / 验签失败 → [`Tristate::Unsigned`]。
@@ -133,12 +155,8 @@ pub fn classify(
     signature: Option<(&[u8; 32], &[u8; 64])>,
     trust: &TrustList,
 ) -> Tristate {
-    // 拼接签名消息（load 路径，非音频线程，允许分配）。
-    // v2 格式：id ‖ manifest ‖ wasm。
-    let mut message = Vec::with_capacity(plugin_id.len() + manifest_bytes.len() + wasm_bytes.len());
-    message.extend_from_slice(plugin_id.as_bytes());
-    message.extend_from_slice(manifest_bytes);
-    message.extend_from_slice(wasm_bytes);
+    // 签名与签名工具共用同一编码，禁止两套拼接逻辑漂移。
+    let message = signed_message(plugin_id, manifest_bytes, wasm_bytes);
 
     match signature {
         Some((pubkey, sig)) if verify_signature(pubkey, &message, sig) => {
@@ -297,8 +315,7 @@ mod tests {
         let vk = signing.verifying_key();
         let id = "official-eq";
         let wasm = b"wasm bytes";
-        let mut message = id.as_bytes().to_vec();
-        message.extend_from_slice(wasm);
+        let message = signed_message(id, b"", wasm);
         let sig = signing.sign(&message);
 
         // 官方公钥命中 → Trusted。
@@ -338,6 +355,53 @@ mod tests {
                 &trust
             ),
             Tristate::Unsigned
+        );
+    }
+
+    #[test]
+    fn signed_message_separates_domain_and_segment_lengths() {
+        let left = signed_message("ab", b"c", b"");
+        let right = signed_message("a", b"bc", b"");
+        assert_ne!(left, right, "可重划分的旧拼接边界不得得到同一消息");
+        let domain = b"tuneux.plugin.signature.v3\0";
+        assert!(left.starts_with(domain));
+        let mut cursor = domain.len();
+        assert_eq!(
+            u64::from_le_bytes(left[cursor..cursor + 8].try_into().expect("id 长度")),
+            2
+        );
+        cursor += 8 + 2;
+        assert_eq!(
+            u64::from_le_bytes(left[cursor..cursor + 8].try_into().expect("manifest 长度")),
+            1
+        );
+        cursor += 8 + 1;
+        assert_eq!(
+            u64::from_le_bytes(left[cursor..cursor + 8].try_into().expect("wasm 长度")),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_v2_signature_is_rejected() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[9u8; 32]);
+        let pubkey = signing.verifying_key().to_bytes();
+        let mut legacy = b"plugin-id".to_vec();
+        legacy.extend_from_slice(b"manifest");
+        legacy.extend_from_slice(b"wasm");
+        let sig = signing.sign(&legacy).to_bytes();
+        let trust = TrustList::from_parts(vec![pubkey]);
+        assert_eq!(
+            classify(
+                "plugin-id",
+                b"manifest",
+                b"wasm",
+                Some((&pubkey, &sig)),
+                &trust,
+            ),
+            Tristate::Unsigned,
+            "旧 v2 裸拼接签名不得静默通过 v3 验签"
         );
     }
 }

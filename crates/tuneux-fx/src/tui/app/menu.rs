@@ -92,6 +92,25 @@ pub enum MenuAction {
     Submenu,
     // —— 文件 ——
     Quit,
+    /// 通过内置选择器多选文件并追加到播放列表。
+    AddFiles,
+    /// 通过内置选择器选择文件夹并递归追加。
+    AddFolder,
+    /// 打开文件：替换当前列表并播放。
+    OpenFiles,
+    /// 打开文件夹：替换当前列表并播放。
+    OpenFolder,
+    RecentFiles,
+    RecentFolders,
+    RecentPlaylists,
+    NewPlaylist,
+    RenamePlaylist,
+    /// 复制当前播放列表（副本名加序号，不切换）。
+    DuplicatePlaylist,
+    /// 删除当前播放列表（两次确认；至少保留一个）。
+    DeletePlaylist,
+    RescanPlaylist,
+    RemoveMissing,
     /// 把浏览器当前目录整体加入播放列表（异步扫描）。
     AddBrowserDir,
     /// 加入浏览器选中项（同 a 键）。
@@ -244,8 +263,24 @@ pub fn menus() -> &'static [Menu] {
             Menu {
                 title: "menu.file",
                 items: vec![
-                    // 打开文件/目录不提供路径手敲入口：文件浏览器（b 键）+ / 搜索
-                    // + 加入项完整覆盖。
+                    MenuItem::new("menu.add_files", "", MenuAction::AddFiles),
+                    MenuItem::new("menu.add_folder", "", MenuAction::AddFolder),
+                    MenuItem::new("menu.open_files", "", MenuAction::OpenFiles),
+                    MenuItem::new("menu.open_folder", "", MenuAction::OpenFolder),
+                    MenuItem::submenu(
+                        "menu.recent",
+                        vec![
+                            MenuItem::new("menu.recent_files", "", MenuAction::RecentFiles),
+                            MenuItem::new("menu.recent_folders", "", MenuAction::RecentFolders),
+                            MenuItem::new("menu.recent_playlists", "", MenuAction::RecentPlaylists),
+                        ],
+                    ),
+                    MenuItem::new("menu.new_playlist", "", MenuAction::NewPlaylist),
+                    MenuItem::new("menu.rename_playlist", "", MenuAction::RenamePlaylist),
+                    MenuItem::new("menu.duplicate_playlist", "", MenuAction::DuplicatePlaylist),
+                    MenuItem::new("menu.delete_playlist", "", MenuAction::DeletePlaylist),
+                    MenuItem::new("menu.rescan_playlist", "", MenuAction::RescanPlaylist),
+                    MenuItem::new("menu.remove_missing", "Ctrl+Y", MenuAction::RemoveMissing),
                     MenuItem::new("menu.add_dir", "", MenuAction::AddBrowserDir),
                     MenuItem::new("menu.add_selection", "a", MenuAction::AddBrowserSelection),
                     MenuItem::new("menu.save_playlist", "", MenuAction::SavePlaylist),
@@ -517,6 +552,19 @@ mod tests {
         let has = |a: MenuAction| actions.contains(&a);
         for a in [
             MenuAction::Quit,
+            MenuAction::AddFiles,
+            MenuAction::AddFolder,
+            MenuAction::OpenFiles,
+            MenuAction::OpenFolder,
+            MenuAction::RecentFiles,
+            MenuAction::RecentFolders,
+            MenuAction::RecentPlaylists,
+            MenuAction::NewPlaylist,
+            MenuAction::RenamePlaylist,
+            MenuAction::DuplicatePlaylist,
+            MenuAction::DeletePlaylist,
+            MenuAction::RescanPlaylist,
+            MenuAction::RemoveMissing,
             MenuAction::AddBrowserDir,
             MenuAction::AddBrowserSelection,
             MenuAction::SavePlaylist,

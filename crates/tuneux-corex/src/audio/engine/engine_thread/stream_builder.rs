@@ -12,6 +12,7 @@ use ringbuf::{traits::*, HeapCons, HeapProd, HeapRb};
 use super::super::compressor::CompressorEffect;
 use super::super::equalizer::EqEffect;
 use super::super::filter::FilterEffect;
+use super::super::meter::WindowMeter;
 use super::super::output::{
     OutputCallback, OutputConfig, OutputDevice, OutputSampleFormat, OutputStream,
 };
@@ -20,7 +21,15 @@ use super::super::spectrum;
 use super::super::{DecoderCmd, SharedState};
 use super::sample_utils::{accumulate_peak, accumulate_spectrum};
 
-pub(super) const RING_CAPACITY: usize = 48000 * 2 * 2;
+const RING_SECONDS: usize = 2;
+
+pub(super) fn ring_capacity(sample_rate: u32, channels: usize) -> usize {
+    (sample_rate.max(1) as usize * channels.max(1) * RING_SECONDS).max(4096)
+}
+
+fn level_window_frames(sample_rate: u32) -> u64 {
+    ((sample_rate.max(1) as u64 * 10) / 1000).max(1)
+}
 
 /// 查询设备是否支持指定采样率。
 pub(super) fn sample_rate_supported(device: &dyn OutputDevice, rate: u32) -> bool {
@@ -35,7 +44,7 @@ pub(super) fn rebuild_stream(
     sample_format: OutputSampleFormat,
     state: &Arc<SharedState>,
 ) -> Option<(Box<dyn OutputStream>, HeapProd<f32>)> {
-    let ring = HeapRb::<f32>::new(RING_CAPACITY);
+    let ring = HeapRb::<f32>::new(ring_capacity(sample_rate, channels as usize));
     let (producer, consumer) = ring.split();
     let config = OutputConfig {
         sample_rate,
@@ -113,6 +122,8 @@ fn switch_stream_for_playback_inner(
     state: &Arc<SharedState>,
     force_rebuild: bool,
 ) {
+    let started_at = std::time::Instant::now();
+    state.diagnostic_log("stream_switch_begin", &format!("{source:?}"));
     let channels = state.stream_channels().max(1) as u16;
     let sample_format = OutputSampleFormat::from_code(state.stream_format_code());
     let (target_sr, want_bitstream) =
@@ -152,6 +163,13 @@ fn switch_stream_for_playback_inner(
 
     let final_bitstream = want_bitstream && *current_stream_sr == target_sr;
     state.set_bitstream(final_bitstream);
+    state.diagnostic_log(
+        "stream_switch_done",
+        &format!(
+            "target_sr={target_sr} bitstream={final_bitstream} elapsed_ms={}",
+            started_at.elapsed().as_millis()
+        ),
+    );
 }
 
 /// 实时回调管线状态。所有缓冲在建流时预分配，回调内不做堆分配和锁操作。
@@ -160,10 +178,12 @@ struct CallbackCtx {
     state: Arc<SharedState>,
     stream_channels: usize,
     stream_sample_rate: u32,
+    level_window_frames: u64,
     last_flush: u64,
     window_frames: u64,
     window_peak_l: f32,
     window_peak_r: f32,
+    meter: WindowMeter,
     l_buf: [f32; spectrum::FFT_SIZE_FOR_BUF],
     r_buf: [f32; spectrum::FFT_SIZE_FOR_BUF],
     buf_idx: usize,
@@ -191,15 +211,20 @@ impl CallbackCtx {
         // 新环在创建时必然为空，不需要再清一次。记住创建时的世代，
         // 防止旧流已完成的清环确认放行后，新流首回调又清掉新曲数据。
         let last_flush = state.flush_epoch();
+        // 新流可能先于首回调暂停；立即确认当前空环，避免解码线程无谓等待约 1 秒。
+        state.ack_flush();
+        state.reset_metering();
         Self {
             consumer,
             state,
             stream_channels,
             stream_sample_rate,
+            level_window_frames: level_window_frames(stream_sample_rate),
             last_flush,
             window_frames: 0,
             window_peak_l: 0.0,
             window_peak_r: 0.0,
+            meter: WindowMeter::new(stream_sample_rate),
             l_buf: [0.0; spectrum::FFT_SIZE_FOR_BUF],
             r_buf: [0.0; spectrum::FFT_SIZE_FOR_BUF],
             buf_idx: 0,
@@ -238,6 +263,8 @@ impl CallbackCtx {
             self.window_frames = 0;
             self.window_peak_l = 0.0;
             self.window_peak_r = 0.0;
+            self.meter.reset();
+            self.state.reset_metering();
             self.l_buf.fill(0.0);
             self.r_buf.fill(0.0);
             self.buf_idx = 0;
@@ -255,6 +282,10 @@ impl CallbackCtx {
         }
 
         let n = self.consumer.pop_slice(data);
+        if n == 0 && self.state.is_playing() && !self.state.at_eof() {
+            self.state
+                .note_underrun((data.len() / stream_channels.max(1)) as u64);
+        }
         let rg = self.state.replay_gain();
         for s in data[..n].iter_mut() {
             *s *= rg;
@@ -296,6 +327,11 @@ impl CallbackCtx {
             }
         }
 
+        if let Some((left, right, correlation)) = self.meter.push(&data[..n], stream_channels) {
+            let clips = self.meter.take_clip_counts();
+            self.state.set_metering(left, right, correlation, clips);
+        }
+
         accumulate_peak(
             &data[..n],
             stream_channels,
@@ -331,7 +367,7 @@ impl CallbackCtx {
         );
 
         self.window_frames += frames;
-        if self.window_frames >= LEVEL_WINDOW_FRAMES {
+        if self.window_frames >= self.level_window_frames {
             self.state
                 .set_level_lr(self.window_peak_l.min(1.0), self.window_peak_r.min(1.0));
             let mut l_sorted = [0.0f32; spectrum::FFT_SIZE_FOR_BUF];
@@ -372,9 +408,6 @@ impl CallbackCtx {
     }
 }
 
-/// 累计窗口帧数（约 10ms @ 48kHz）。
-const LEVEL_WINDOW_FRAMES: u64 = 480;
-
 /// 建输出流并接线统一 f32 回调。
 pub(super) fn build_stream(
     device: &dyn OutputDevice,
@@ -397,6 +430,15 @@ pub(super) fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_sample_rates_keep_realtime_work_and_buffer_duration_stable() {
+        assert_eq!(level_window_frames(48_000), 480);
+        assert_eq!(level_window_frames(44_100), 441);
+        assert_eq!(level_window_frames(192_000), 1920);
+        assert_eq!(ring_capacity(48_000, 2), 192_000);
+        assert_eq!(ring_capacity(192_000, 2), 768_000);
+    }
 
     #[test]
     fn callback_pipeline_applies_volume_and_silence_tail() {
@@ -433,6 +475,17 @@ mod tests {
         assert!(out.iter().all(|s| s.is_finite()));
         assert_eq!(out, [0.0, 0.0, out[2], out[3]]);
         assert!(out[2].abs() < 0.01 && out[3].abs() < 0.01);
+    }
+
+    #[test]
+    fn fresh_stream_acknowledges_empty_ring_without_callback() {
+        let state = Arc::new(SharedState::default());
+        state.bump_flush();
+        assert!(!state.flush_acked());
+        let ring = HeapRb::<f32>::new(8);
+        let (_prod, cons) = ring.split();
+        let _ctx = CallbackCtx::new(cons, state.clone(), 48_000, 2);
+        assert!(state.flush_acked(), "新空环不得等首回调才确认");
     }
 
     #[test]

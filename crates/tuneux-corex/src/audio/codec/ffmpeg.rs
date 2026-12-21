@@ -2,12 +2,11 @@
 //!
 //! ## 设计动机
 //!
-//! FFmpeg（libavcodec/libavformat）采用 LGPL/GPL 许可，直接链接会将
-//! 传染条款带入 tuneux 整体二进制。为规避此风险，本后端以**子进程**方式
-//! 调用 `ffmpeg` CLI，宿主进程仅通过管道读写 PCM 数据，不构成"衍生作品"
-//! 意义上的链接——这是业界通行的合规隔离手段。
+//! 桌面后端以子进程调用 `ffmpeg` CLI，宿主通过管道读取 PCM。
+//! 随包组件仍须满足其 LGPL 义务；进程边界本身不免除许可责任。
 //!
-//! 约束：FFmpeg 后端仅在桌面平台可选启用（移动端 / WASM 无 CLI）。
+//! Android/iOS 不使用 CLI：其独立 LGPL 动态库后端位于 `mobile_ffmpeg.rs`，
+//! C ABI 边界由 `tuneux-ffilayerx` 隔离。
 //!
 //! ## 二进制查找链（ffmpeg 与 ffprobe 同规格镜像）
 //!
@@ -65,38 +64,15 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::decoder::{AudioParams, DecodeError, DecoderBackend};
 use super::source::MediaSource;
 
-/// 需要 FFmpeg 才能解码的文件扩展名集合（大小写不敏感）。
-///
-/// - 音频长尾 11 种：symphonia 不支持或支持不完整，是 FFmpeg 后端的主要目标；
-/// - 视频容器 11 种：mkv/avi/ts/m2ts/wmv/mpg/mpeg/vob/mp4/mov/rmvb——
-///   取音轨播放（命令行的 `-vn -sn` 本就丢弃画面，纯音频行为）。
-///
-/// 注意：**不含** symphonia 已支持的格式（mp3/flac/wav/ogg/m4a/aac/alac/opus/wv）
-/// ——工厂对 symphonia 格式走进程内后端，ffmpeg 仅作长尾补位。
-/// 曾含的 `ofr`（OptimFROG）已删：FFmpeg 源码无该格式实现，列入永远
-/// 解码失败，属过度承诺。
-const FFMPEG_EXTENSIONS: &[&str] = &[
-    // —— 音频长尾 ——
-    "ape", // Monkey's Audio
-    "wma", // Windows Media Audio
-    "flv", // Flash Video（音频轨）
-    "tak", // TAK 无损
-    "mpc", // Musepack
-    "shn", // Shorten
-    "ac3", // Dolby Digital
-    "dts", // DTS
-    "tta", // True Audio
-    "dsf", // DSD Stream File（1-bit 音频，ffmpeg 解为 PCM）
-    "dff", // DSDIFF（DSD 的另一种容器）
-    // —— 视频容器（取音轨，不出画面） ——
-    "mkv", "avi", "ts", "m2ts", "wmv", "mpg", "mpeg", "vob", "mp4", "mov", "rmvb",
-];
+pub(crate) use super::ffmpeg_common::is_ffmpeg_source;
 
 /// ffmpeg / ffprobe 的可执行文件查找结果（含负结果），进程内只查找一次。
 static FFMPEG_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -104,6 +80,8 @@ static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// 流式 WAV 头最大扫描字节数（正常 < 200 字节；超限视为畸形输出）。
 const WAV_HEADER_SCAN_LIMIT: usize = 64 * 1024;
+const TOOL_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 采样率合理性上限（Hz）：768 kHz 覆盖 768k PCM 与 DSD128 转换率
 /// （705.6 kHz）。恶意构造的容器可声明荒谬采样率（u32 上限），若照单
@@ -122,17 +100,6 @@ fn sane_rate(rate: u32) -> bool {
 /// 声道数是否在合理范围（1 ~ 8）。
 fn sane_channels(ch: u16) -> bool {
     (1..=MAX_SANE_CHANNELS).contains(&ch)
-}
-
-/// 判断源是否应交给 FFmpeg 后端处理（按扩展名，大小写不敏感）。
-pub(crate) fn is_ffmpeg_source(source: &MediaSource) -> bool {
-    source
-        .extension()
-        .map(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            FFMPEG_EXTENSIONS.contains(&lower.as_str())
-        })
-        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -178,14 +145,64 @@ fn tool_candidates(exe_dir: &Path, tool: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Windows 进程创建标志 `CREATE_NO_WINDOW`：阻止无控制台的 GUI 父进程
+/// （`tuneux-max`）派生 `ffmpeg.exe` / `ffprobe.exe` 时弹出命令行黑框，
+/// 同时避免 TUI 场景下子进程附着父控制台干扰终端 raw-mode。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 统一构造 FFmpeg/ffprobe 子进程命令（Windows 静默不弹窗；Unix 保持标准流隔离）。
+fn ffmpeg_command(bin: &Path) -> Command {
+    let cmd = Command::new(bin);
+    #[cfg(windows)]
+    let cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    cmd
+}
+
+fn run_tool_with_timeout(mut command: Command, timeout: Duration) -> Option<Output> {
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+    let stdout = reader.join().ok()?;
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 /// 试跑 `-version` 并取标准输出；执行失败或非零退出返回 None。
 fn read_version_output(bin: &Path) -> Option<String> {
-    let out = Command::new(bin)
+    let mut command = ffmpeg_command(bin);
+    command
         .arg("-version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stdout(Stdio::piped());
+    let out = run_tool_with_timeout(command, TOOL_EXIT_TIMEOUT)?;
     if !out.status.success() {
         return None;
     }
@@ -289,7 +306,8 @@ fn parse_probe_output(text: &str) -> ProbeInfo {
 /// 用 ffprobe 探测音源：原生采样率 + 时长 + 码率 + 编码名。
 /// ffprobe 缺席 / 执行失败 / 文件不识 均返回 None（调用方自行回退）。
 fn probe_media(ffprobe: &Path, path: &Path) -> Option<ProbeInfo> {
-    let out = Command::new(ffprobe)
+    let mut command = ffmpeg_command(ffprobe);
+    command
         .args([
             "-v",
             "error",
@@ -308,8 +326,8 @@ fn probe_media(ffprobe: &Path, path: &Path) -> Option<ProbeInfo> {
         .arg(path)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stdout(Stdio::piped());
+    let out = run_tool_with_timeout(command, TOOL_EXIT_TIMEOUT)?;
     if !out.status.success() {
         return None;
     }
@@ -401,6 +419,83 @@ fn parse_wav_header(buf: &[u8]) -> Option<WavHeader> {
 // 解码后端
 // ---------------------------------------------------------------------------
 
+struct TimedReader {
+    receiver: Receiver<std::io::Result<Vec<u8>>>,
+    chunk: Vec<u8>,
+    offset: usize,
+    timeout: Duration,
+}
+
+impl TimedReader {
+    fn new(receiver: Receiver<std::io::Result<Vec<u8>>>, timeout: Duration) -> Self {
+        Self {
+            receiver,
+            chunk: Vec::new(),
+            offset: 0,
+            timeout,
+        }
+    }
+}
+
+impl Read for TimedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.offset < self.chunk.len() {
+                let count = buf.len().min(self.chunk.len() - self.offset);
+                buf[..count].copy_from_slice(&self.chunk[self.offset..self.offset + count]);
+                self.offset += count;
+                return Ok(count);
+            }
+            match self.receiver.recv_timeout(self.timeout) {
+                Ok(Ok(chunk)) => {
+                    self.chunk = chunk;
+                    self.offset = 0;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "FFmpeg 输出读取超时",
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+    }
+}
+
+fn spawn_stdout_reader(
+    stdout: std::process::ChildStdout,
+) -> (
+    Receiver<std::io::Result<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (sender, receiver) = sync_channel(8);
+    let handle = std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if sender.send(Ok(buf[..count].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    (receiver, handle)
+}
+
 /// 构造 ffmpeg 解码命令行参数（纯函数，便于断言）。
 ///
 /// `pin_48k` 为 true 时钉 `-ar 48000`（探测失败的回退口径）；
@@ -466,6 +561,11 @@ pub(crate) struct FfmpegBackend {
     pin_48k: bool,
     /// 输入文件路径（seek respawn 时复用）。
     input_path: Box<Path>,
+    /// stdout 通道读取端；先于此关闭可唤醒阻塞的发送线程。
+    stdout: Option<TimedReader>,
+    /// stdout / stderr 读取线程，均在终止子进程后回收。
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     /// stderr 异步读取缓存（错误透传用）。
     stderr_cache: Option<Arc<Mutex<String>>>,
 }
@@ -546,6 +646,9 @@ impl FfmpegBackend {
             header_done: false,
             pin_48k,
             input_path: path.to_path_buf().into_boxed_path(),
+            stdout: None,
+            stdout_thread: None,
+            stderr_thread: None,
             stderr_cache: None,
         };
         backend.start()
@@ -562,7 +665,7 @@ impl FfmpegBackend {
     /// `seek_secs` 为 Some 时加 `-ss` 参数（从目标秒开始输出）。
     /// stdout 管道归本实例读取；stderr 由异步线程读入缓存。
     fn spawn_process(&mut self, seek_secs: Option<f64>) -> Result<(), DecodeError> {
-        let mut cmd = Command::new(&self.ffmpeg_bin);
+        let mut cmd = ffmpeg_command(&self.ffmpeg_bin);
         cmd.args(decode_args(&self.input_path, seek_secs, self.pin_48k))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -572,11 +675,19 @@ impl FfmpegBackend {
             .spawn()
             .map_err(|e| DecodeError::Io(format!("spawn ffmpeg 失败：{e}")))?;
 
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DecodeError::Decode("FFmpeg stdout 管道不可用".to_string()))?;
+        let (receiver, stdout_thread) = spawn_stdout_reader(stdout);
+        self.stdout = Some(TimedReader::new(receiver, STREAM_READ_TIMEOUT));
+        self.stdout_thread = Some(stdout_thread);
+
         // stderr 异步读取（避免管道满阻塞子进程；错误文本缓存供透传）
         if let Some(stderr) = child.stderr.take() {
             let cache = Arc::new(Mutex::new(String::new()));
             let cache2 = Arc::clone(&cache);
-            std::thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 let mut reader = stderr;
                 let mut buf = String::new();
                 let _ = reader.read_to_string(&mut buf);
@@ -584,6 +695,7 @@ impl FfmpegBackend {
                     *guard = buf;
                 }
             });
+            self.stderr_thread = Some(handle);
             self.stderr_cache = Some(cache);
         }
 
@@ -593,9 +705,16 @@ impl FfmpegBackend {
 
     /// 终止子进程并等待退出（seek respawn / Drop 时用）。
     fn kill_child(&mut self) {
+        self.stdout = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
         }
     }
 
@@ -648,10 +767,10 @@ impl DecoderBackend for FfmpegBackend {
         let mut filled = 0usize;
         let mut read_err: Option<DecodeError> = None;
         {
-            let stdout = child
+            let stdout = self
                 .stdout
                 .as_mut()
-                .ok_or_else(|| DecodeError::Decode("FFmpeg stdout 管道不可用".to_string()))?;
+                .ok_or_else(|| DecodeError::Decode("FFmpeg stdout 通道不可用".to_string()))?;
 
             // 阶段一：首调解析 WAV 头，遗留字节转入 pending 当 PCM。
             if !self.header_done {
@@ -712,6 +831,7 @@ impl DecoderBackend for FfmpegBackend {
         }
 
         if let Some(e) = read_err {
+            self.kill_child();
             return Err(e);
         }
 
@@ -789,15 +909,19 @@ mod tests {
         dir
     }
 
-    /// 写一个打印假 `-version` 输出的可执行脚本（Unix）。
     #[cfg(unix)]
-    fn write_fake_tool(path: &Path, version_text: &str) {
+    fn write_shell_script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        let script = format!("#!/bin/sh\ncat <<'EOF'\n{version_text}\nEOF\n");
-        std::fs::write(path, script).expect("脚本可写");
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("脚本可写");
         let mut perm = std::fs::metadata(path).expect("可读元数据").permissions();
         perm.set_mode(0o755);
         std::fs::set_permissions(path, perm).expect("可加可执行位");
+    }
+
+    /// 写一个打印假 `-version` 输出的可执行脚本（Unix）。
+    #[cfg(unix)]
+    fn write_fake_tool(path: &Path, version_text: &str) {
+        write_shell_script(path, &format!("cat <<'EOF'\n{version_text}\nEOF\n"));
     }
 
     const LGPL_VERSION: &str = "ffmpeg version 9.0.2\nconfiguration: --disable-network --disable-autodetect\nlibavutil 59.";
@@ -962,6 +1086,48 @@ mod tests {
             None,
             "不存在候选应落空"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_timeout_kills_and_reclaims_process() {
+        let root = unique_tmp("tool-timeout");
+        let tool = root.join("ffmpeg-hang");
+        write_shell_script(&tool, "exec sleep 30\n");
+        let start = Instant::now();
+        let command = ffmpeg_command(&tool);
+        assert!(
+            run_tool_with_timeout(command, Duration::from_millis(100)).is_none(),
+            "永不退出的工具应按超时失败"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "超时后应立即 kill + wait，不得等待脚本自然结束"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_timeout_kills_and_reclaims_process() {
+        let root = unique_tmp("decode-timeout");
+        let tool = root.join("ffmpeg-silent");
+        write_shell_script(&tool, "exec sleep 30\n");
+        let input = root.join("silent.ape");
+        std::fs::write(&input, b"fake").expect("输入文件可写");
+        let mut backend = FfmpegBackend::open_impl(&input, tool, None).expect("应能打开假工具");
+        backend.stdout.as_mut().expect("stdout 通道").timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        let result = backend.decode_next();
+        assert!(
+            matches!(result, Err(DecodeError::Io(ref message)) if message.contains("超时")),
+            "无输出解码应返回超时错误，实际：{result:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3), "超时应有界");
+        assert!(backend.child.is_none(), "超时后子进程已回收");
+        assert!(backend.stdout_thread.is_none(), "stdout 线程已回收");
+        assert!(backend.stderr_thread.is_none(), "stderr 线程已回收");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1186,8 +1352,12 @@ mod tests {
     /// 真实工具目录：TUNEUX_FFMPEG_DIR 环境变量指向含 ffmpeg/ffprobe 的目录。
     fn real_tools() -> Option<(PathBuf, PathBuf)> {
         let dir = std::env::var("TUNEUX_FFMPEG_DIR").ok()?;
-        let ffmpeg = Path::new(&dir).join("ffmpeg");
-        let ffprobe = Path::new(&dir).join("ffprobe");
+        let base = Path::new(&dir);
+        let (ffmpeg, ffprobe) = if cfg!(windows) {
+            (base.join("ffmpeg.exe"), base.join("ffprobe.exe"))
+        } else {
+            (base.join("ffmpeg"), base.join("ffprobe"))
+        };
         if ffmpeg.is_file() && ffprobe.is_file() {
             Some((ffmpeg, ffprobe))
         } else {
@@ -1305,5 +1475,28 @@ mod tests {
         // 47952×2 的裸式 = 38361（%4 = 1）——对齐后应为 38360；
         // 本断言在「未对齐」实现下必红（能抓住原缺陷）。
         assert_eq!(pcm_buf_len(47_952, 2), 38_360);
+    }
+
+    #[test]
+    fn ffmpeg_command_uses_no_window_and_centralizes_spawn() {
+        #[cfg(windows)]
+        {
+            assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+            let out = ffmpeg_command(Path::new("cmd.exe"))
+                .args(["/C", "echo", "ok"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .expect("Windows 静默子进程应可正常执行");
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        }
+        let src = include_str!("ffmpeg.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(
+            prod_src.matches("Command::new(").count(),
+            1,
+            "生产代码只应在 ffmpeg_command 内调用 Command::new，防遗漏 CREATE_NO_WINDOW"
+        );
     }
 }

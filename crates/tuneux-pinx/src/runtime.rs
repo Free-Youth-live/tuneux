@@ -250,7 +250,7 @@ impl WasmHost {
         allowed: &[Capability],
     ) -> Result<LoadedPlugin, HostError> {
         // 验签 → 信任三态（身份标签；不拒绝加载，三态随插件返回供发行版呈现）。
-        // v2：签名消息 = id ‖ manifest ‖ wasm（能力清单纳入签名面）。
+        // v3：签名消息 = 域 + 各段长度 + id + manifest + wasm。
         let tristate = classify(plugin_id, manifest_bytes, wasm_bytes, signature, trust);
         let granted =
             arbitrate(requested, allowed).map_err(|e| HostError::Cap(format!("{e:?}")))?;
@@ -633,8 +633,7 @@ mod tests {
         // 官方插件走真验签：私钥签名 → 官方公钥内嵌信任清单 → Trusted。
         let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-eq".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-eq", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         let mut plugin = host
@@ -1028,8 +1027,7 @@ mod tests {
         let host = WasmHost::new(100_000, 4, eq_slots.clone(), comp_slots);
         let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-eq".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-eq", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         let mut plugin = host
@@ -1079,8 +1077,7 @@ mod tests {
         let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
         let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-meter".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-meter", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         let mut plugin = host
@@ -1136,8 +1133,7 @@ mod tests {
         let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
         let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-meter".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-meter", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         // 申请 meter_read 但授予为空：导入函数未注册，装载必须失败。
@@ -1164,8 +1160,7 @@ mod tests {
         let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
         let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-eq".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-eq", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         let mut plugin = host
@@ -1230,8 +1225,7 @@ mod tests {
         let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
         let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
         let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-vis".to_vec();
-        message.extend_from_slice(&wasm);
+        let message = crate::signed_message("tuneux-vis", b"", &wasm);
         let sig = signing.sign(&message).to_bytes();
         let trust = TrustList::from_parts(vec![pubkey]);
         let mut plugin = host
@@ -1254,140 +1248,5 @@ mod tests {
             Some("你好，可视化"),
             "tick 后应读到插件写入的画面"
         );
-    }
-
-    /// 第一方可视化插件「能量条」端到端：注入低桶满能量频谱 → tick →
-    /// 读回字符画，验证低行满块、中高行空块。
-    #[test]
-    fn visual_energy_bars_end_to_end() {
-        // 读 assets 里的 WAT 源现场编译（不依赖 plugins/ 产物与签名）。
-        let wat_path = format!(
-            "{}/../tuneux-fx/assets/可视化-能量条.wat",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let wasm =
-            wat::parse_str(std::fs::read_to_string(&wat_path).expect("读取可视化 WAT 源失败"))
-                .expect("WAT 应编译成功");
-        let eq_slots: [Arc<EqParams>; EQ_SLOTS] =
-            std::array::from_fn(|_| Arc::new(EqParams::new()));
-        let comp_slots: [Arc<CompressorParams>; COMP_SLOTS] =
-            std::array::from_fn(|_| Arc::new(CompressorParams::new()));
-        let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-vis".to_vec();
-        message.extend_from_slice(&wasm);
-        let sig = signing.sign(&message).to_bytes();
-        let trust = TrustList::from_parts(vec![pubkey]);
-        let mut plugin = host
-            .load(
-                &wasm,
-                "tuneux-vis",
-                b"",
-                Some((&pubkey, &sig)),
-                &trust,
-                &[Capability::MeterRead],
-                &[Capability::MeterRead],
-            )
-            .expect("可视化插件应加载");
-        plugin.call_init(0).expect("init");
-        // 注入：前 85 段满能量（低桶 [0,85)），其余 0。
-        let mut bands = vec![0.0f32; 256];
-        for v in &mut bands[..85] {
-            *v = 1.0;
-        }
-        plugin.set_meter(&bands);
-        plugin.call_tick().expect("tick");
-        let frame = plugin.read_visual().expect("应有画面");
-        let mut lines = frame.lines();
-        let low = lines.next().expect("低行");
-        assert!(low.starts_with("低 "), "低行前缀：{low}");
-        assert_eq!(low.matches('█').count(), 10, "低桶满能量应满格：{low}");
-        let mid = lines.next().expect("中行");
-        assert_eq!(mid.matches('█').count(), 0, "中桶零能量应空格：{mid}");
-        let high = lines.next().expect("高行");
-        assert_eq!(high.matches('█').count(), 0, "高桶零能量应空格：{high}");
-    }
-
-    /// 全链路真实性验证：1kHz 纯音 → corex 真实 FFT（compute_spectrum_bands）
-    /// → 频谱快照 → 插件 tick → 字符画——中桶应显著亮、低/高桶应近空。
-    /// 证明插件面板显示的是真实音频数据，不是演示动画。
-    #[test]
-    fn visual_energy_bars_reflect_real_fft() {
-        // 1kHz 纯音（48kHz 采样，FFT_SIZE 样本）——中频。
-        const N: usize = tuneux_corex::spectrum::FFT_SIZE;
-        let mut samples = [0.0f32; N];
-        for (i, s) in samples.iter_mut().enumerate() {
-            *s = (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin();
-        }
-        let mut planner = rustfft::FftPlanner::new();
-        let mut fft_buf = vec![rustfft::num_complex::Complex::new(0.0f32, 0.0); N];
-        let mut scratch = vec![rustfft::num_complex::Complex::new(0.0f32, 0.0); N];
-        let bands = tuneux_corex::spectrum::compute_spectrum_bands(
-            &samples,
-            48000,
-            &mut planner,
-            &mut fft_buf,
-            &mut scratch,
-        );
-        // 先 sanity：1kHz 纯音的频谱峰值应在中桶区（256 段对数分布，
-        // 48k 采样 Nyquist 24kHz，1kHz ≈ 第 10-11 段——在低桶！）。
-        // 不断言桶归属，先记录峰值位置，用插件画面验证一致性。
-        // 读 assets 里的 WAT 源现场编译（不依赖 plugins/ 产物与签名）。
-        let wat_path = format!(
-            "{}/../tuneux-fx/assets/可视化-能量条.wat",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let wasm =
-            wat::parse_str(std::fs::read_to_string(&wat_path).expect("读取可视化 WAT 源失败"))
-                .expect("WAT 应编译成功");
-        let eq_slots: [Arc<EqParams>; EQ_SLOTS] =
-            std::array::from_fn(|_| Arc::new(EqParams::new()));
-        let comp_slots: [Arc<CompressorParams>; COMP_SLOTS] =
-            std::array::from_fn(|_| Arc::new(CompressorParams::new()));
-        let host = WasmHost::new(100_000, 4, eq_slots, comp_slots);
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        let mut message = b"tuneux-vis".to_vec();
-        message.extend_from_slice(&wasm);
-        let sig = signing.sign(&message).to_bytes();
-        let trust = TrustList::from_parts(vec![pubkey]);
-        let mut plugin = host
-            .load(
-                &wasm,
-                "tuneux-vis",
-                b"",
-                Some((&pubkey, &sig)),
-                &trust,
-                &[Capability::MeterRead],
-                &[Capability::MeterRead],
-            )
-            .expect("可视化插件应加载");
-        plugin.call_init(0).expect("init");
-        plugin.set_meter(&bands);
-        plugin.call_tick().expect("tick");
-        let frame = plugin.read_visual().expect("应有画面");
-        // 真实 FFT 的 256 段按线性频率分布；1kHz 落在低桶（约第 10 段），
-        // 因此插件画面的「低」行应有块、且块数与真实频谱能量一致（非随机）。
-        let mut lines = frame.lines();
-        let low = lines.next().expect("低行");
-        let mid = lines.next().expect("中行");
-        let high = lines.next().expect("高行");
-        // 峰值段位置与块数的关系：真实链路 = 画面数值与 FFT 输出一致。
-        //（实测：corex 频段为对数分布，1kHz 落第 138 段 ∈ 中桶 [86,171)。
-        // 三桶实为 低≈20-200Hz / 中≈200Hz-2kHz / 高≈2k-20kHz。）
-        let peak_idx = bands
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .expect("频谱非空");
-        assert!(
-            (86..171).contains(&peak_idx),
-            "1kHz 峰值应在中桶（实际第 {peak_idx} 段）"
-        );
-        assert_eq!(low.matches('█').count(), 0, "低桶应空：{low}");
-        assert!(mid.matches('█').count() > 0, "中桶应有块：{mid}");
-        assert_eq!(high.matches('█').count(), 0, "高桶应空：{high}");
     }
 }

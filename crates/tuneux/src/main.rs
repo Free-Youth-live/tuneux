@@ -22,7 +22,7 @@ use std::io::{self, Stdout};
 
 // 第三方库
 use crossterm::{
-    event::{self, Event, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -150,20 +150,13 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
     let mut scan_added = 0usize;
 
     loop {
-        // 在绘制前，根据当前终端尺寸调整浏览器滚动偏移，确保选中项可见。
-        // 放在事件循环而非 draw 里，是因为：
-        // 1. draw 拿到的是 &App（不可变），无法调 &mut ensure_visible；
-        //    若在 draw 内 clone 整个 FsBrowser 会每帧深拷贝 Vec<Entry>；
-        // 2. 在事件循环里基于 terminal.size() 直接计算高度，draw 只负责
-        //    读取已算好的 scroll 值渲染——职责清晰且无多余拷贝。
+        // 在绘制前，根据当前终端尺寸调整浏览器滚动偏移，让选中项位于窗口中央。
+        // 放在事件循环而非 draw 里，是因为 draw 拿到的是 &App，不能修改滚动状态；
+        // 在事件循环里基于 terminal.size() 直接计算高度，draw 只负责读取已算好的 scroll。
         //
         // 高度推算统一走 render::layout_metrics（布局单一真相源），
-        // 与 draw 内布局天然一致——此前这里手写 term_h-13 / main_h/2 等
-        // 公式，与 draw 内 Constraint 是两份独立实现，容易漂移。
-        //
-        // 给 ensure_visible 传"实际能放多少行"，否则它以为还有空间不滚——
-        // Half 模式时播放列表只能显示 ~7 行但 ensure_visible 以为是 16，
-        // 选中项落到 7 之外就出"光标不动、列表不滚"的假象。
+        // 避免这里与 draw 内 Constraint 形成两份独立实现。
+        // center_on_selected 使用实际可见行数，Half 模式下也不会误用整窗高度。
         let size = terminal.size()?;
         let metrics = layout_metrics(
             (size.width, size.height),
@@ -175,7 +168,7 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
             config.browser_ratio,
         );
         // 目录异步载入结果：到达后应用到浏览器（后台线程读大目录不卡 UI；
-        // 放在 ensure_visible/draw 之前，导航结果未应用前不参与本帧渲染）。
+        // 放在居中滚动校正/draw 之前，导航结果未应用前不参与本帧渲染）。
         if let Ok((gen, resolved, result)) = app.dir_load_rx.try_recv() {
             // 只应用最新一次导航的结果，丢弃陈旧结果。
             if gen + 1 == app.dir_load_gen {
@@ -252,12 +245,22 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
         // 恢复期元数据后台回填：逐帧有界合入（与扫描池同款节流），只补缺失项
         // ——启动恢复不再逐首同步 from_file（内含封面字节读取）阻塞数十秒。
         app.drain_restore_metadata(64);
-        // 播放列表行每帧只算一次，供滚动可见性校正与渲染共用（与 fx 同源）。
+        // 封面墙缩略图：合入后台已建好的结果；池仍忙时持续重绘，
+        // 让封面随结果陆续出现（而不是首次打开卡住等全部建完）。
+        let covers_merged = app.cover_thumbs.drain(16);
+        let covers_busy = covers_merged > 0 || !app.cover_thumbs.is_idle();
+        // 元数据预取：补齐列表里尚未读到时长的条目（时长列 / 组头总时长）。
+        // 先合入已完成的结果，再按预算提交新的缺失项；恢复回填在上方已
+        // 优先处理，此处只补它没覆盖到的。预取期间持续重绘直到追平。
+        let merged = app.drain_metadata_backfill(64);
+        let requested = app.request_missing_metadata(16);
+        let metadata_busy = merged > 0 || requested > 0 || !app.metadata_pool.is_idle();
+        // 播放列表行每帧只算一次，供滚动居中校正与渲染共用（与 fx 同源）。
         let rows = app.playlist_rows();
-        app.browser.ensure_visible(metrics.browser_visible_h);
-        app.ensure_playlist_visible(&rows, metrics.playlist_visible_rows);
+        app.browser.center_on_selected(metrics.browser_visible_h);
+        app.center_playlist_selected(&rows, metrics.playlist_visible_rows);
 
-        // 渲染界面（draw 需要 &mut app：电平乱码每帧推进 rng 状态）
+        // 渲染界面（draw 需要 &mut app 写界面缓存；字符种子按 100ms 时间槽推进，同槽重绘不变）
         let dt = last_frame.elapsed();
         last_frame = std::time::Instant::now();
         terminal.draw(|frame| draw(frame, &mut app, config, &rows, dt))?;
@@ -271,6 +274,10 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
             && app.engine.as_ref().is_some_and(|e| e.is_playing());
         let frame_wait = if animating {
             std::time::Duration::from_millis(33)
+        } else if metadata_busy || covers_busy {
+            // 预取进行中：事件循环空闲时也及时重绘，让时长列 / 组头总时长
+            // 随结果合入尽快出现（不等用户按键）。
+            std::time::Duration::from_millis(50)
         } else {
             std::time::Duration::from_millis(100)
         };
@@ -279,8 +286,8 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
         // 同时也让进度条等动态信息能周期性刷新。
         if event::poll(frame_wait)? {
             if let Event::Key(key) = event::read()? {
-                // KeyEventKind::Press 过滤掉释放/重复事件，只处理按下
-                if key.kind == KeyEventKind::Press {
+                // 放行 Press 以及列表上下导航键的 Repeat，阻止破坏性/切换键长按连发。
+                if is_key_event_accepted(&key, app.search_mode) {
                     if !app.handle_key(key, config) {
                         break;
                     }
@@ -439,9 +446,60 @@ fn run(mut terminal: Terminal<CrosstermBackend<Stdout>>, config: &mut Config) ->
     Ok(())
 }
 
+/// 允许所有 Press 事件，以及列表导航键的长按 Repeat 事件；
+/// 释放事件与非导航键的 Repeat 均忽略，避免误触连发切换/删除。
+fn is_key_event_accepted(key: &KeyEvent, in_text_input: bool) -> bool {
+    match key.kind {
+        KeyEventKind::Press => true,
+        KeyEventKind::Repeat => {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return false;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => true,
+                KeyCode::Char('j' | 'k') => !in_text_input,
+                _ => false,
+            }
+        }
+        KeyEventKind::Release => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeatable_navigation_keys_allow_repeat_while_actions_do_not() {
+        let mk = |code, kind| KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Down, KeyEventKind::Repeat),
+            false
+        ));
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Up, KeyEventKind::Repeat),
+            true
+        ));
+        assert!(is_key_event_accepted(
+            &mk(KeyCode::Char('j'), KeyEventKind::Repeat),
+            false
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Char('j'), KeyEventKind::Repeat),
+            true
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Char(' '), KeyEventKind::Repeat),
+            false
+        ));
+        assert!(!is_key_event_accepted(
+            &mk(KeyCode::Down, KeyEventKind::Release),
+            false
+        ));
+    }
 
     /// 媒体键排空：单轮消费有界（洪泛不拖垮主循环）+ 同类事件合并
     /// （每种动作只执行一次），剩余事件保留在通道供后续轮次消费。

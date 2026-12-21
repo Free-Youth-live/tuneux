@@ -10,12 +10,19 @@ struct ContentView: View {
     @ObservedObject var model: PlayerModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var systemColorScheme
     @AppStorage("settings.colorMode") private var colorMode = "dark"
+    @AppStorage("settings.theme") private var themeID = BrandTheme.terminal.rawValue
+    @AppStorage("settings.barStyle") private var barStyle = SpectrumCharacterStyle.matrix.rawValue
     @State private var showImporter = false
     @State private var showPlaylistExporter = false
     @State private var playlistDocument = M3UPlaylistDocument()
     @State private var importMode = ImportMode.file
     @State private var selectedPage = AppPage.nowPlaying
+
+    private var theme: BrandTheme {
+        BrandTheme(rawValue: themeID) ?? .terminal
+    }
 
     private var sidebarSelection: Binding<AppPage?> {
         Binding(
@@ -25,28 +32,59 @@ struct ContentView: View {
     }
 
     private var preferredScheme: ColorScheme? {
-        switch colorMode {
-        case "dark": .dark
-        case "light": .light
-        default: nil
-        }
+        if let fixed = theme.fixedColorScheme { return fixed }
+        if colorMode == "dark" { return .dark }
+        if colorMode == "light" { return .light }
+        return nil
+    }
+
+    private var palette: BrandPalette {
+        theme.palette(for: preferredScheme ?? systemColorScheme)
     }
 
     var body: some View {
         Group {
             if horizontalSizeClass == .regular {
                 NavigationSplitView {
-                    List(AppPage.primaryPages, selection: sidebarSelection) { page in
+                    List(AppPage.primaryPages + [.player], selection: sidebarSelection) { page in
                         Label(page.title, systemImage: page.symbol)
-                            .foregroundStyle(selectedPage == page ? BrandStyle.onAccent : .primary)
+                            .foregroundStyle(selectedPage == page ? palette.onAccent : palette.foreground)
                             .tag(page)
                     }
+                    .scrollContentBackground(.hidden)
+                    .background(palette.windowBackground)
                     .navigationTitle("tuneux-x")
+                    .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 260)
                 } detail: {
-                    pageWithMiniPlayer(selectedPage)
+                    GeometryReader { proxy in
+                        // 平板横屏（提案 `20261220_004` §四）且选中的是播放器或媒体库时用同骨架布局；
+                        // 其余页面与窄窗口（分屏、台前调度）仍走原有页面。
+                        let tablet = TabletLayoutView.applies(
+                            width: proxy.size.width,
+                            height: proxy.size.height
+                        )
+                        if tablet && (selectedPage == .player || selectedPage == .library) {
+                            TabletLayoutView(
+                                model: model,
+                                barStyle: barStyle,
+                                onAdd: { presentImporter(mode: .folder) },
+                                onShowPlayer: { selectedPage = .nowPlaying },
+                                onExport: exportPlaylist
+                            )
+                        } else if selectedPage == .player {
+                            pageWithMiniPlayer(.nowPlaying)
+                        } else {
+                            pageWithMiniPlayer(selectedPage)
+                        }
+                    }
                 }
             } else {
-                TabView(selection: $selectedPage) {
+                // compact 标签栏没有 .player 标签：宽屏选中「播放器」后窗口变窄时
+                // 回落「正在播放」，避免 TabView 选中无对应页而显示空白。
+                TabView(selection: Binding(
+                    get: { selectedPage == .player ? AppPage.nowPlaying : selectedPage },
+                    set: { selectedPage = $0 }
+                )) {
                     ForEach(AppPage.primaryPages) { page in
                         pageWithMiniPlayer(page)
                             .tabItem {
@@ -55,11 +93,13 @@ struct ContentView: View {
                             .tag(page)
                     }
                 }
-                .toolbarBackground(BrandStyle.contentBackground, for: .tabBar)
+                .toolbarBackground(palette.contentBackground, for: .tabBar)
                 .toolbarBackground(.visible, for: .tabBar)
             }
         }
-        .tint(BrandStyle.accent)
+        .environment(\.brandPalette, palette)
+        .foregroundStyle(palette.foreground)
+        .tint(palette.accent)
         .preferredColorScheme(preferredScheme)
         .fileImporter(
             isPresented: $showImporter,
@@ -117,6 +157,8 @@ struct ContentView: View {
     @ViewBuilder
     private func pageView(_ page: AppPage) -> some View {
         switch page {
+        case .player:
+            EmptyView()
         case .library:
             MediaLibraryView(
                 model: model,
@@ -137,7 +179,7 @@ struct ContentView: View {
                 onExport: exportPlaylist
             )
         case .visual:
-            VisualizationView(model: model)
+            VisualizationView(model: model, barStyle: barStyle)
         case .browse:
             BrowseView(
                 model: model,
@@ -147,6 +189,9 @@ struct ContentView: View {
         case .settings:
             SettingsView(
                 model: model,
+                colorMode: $colorMode,
+                themeID: $themeID,
+                barStyle: $barStyle,
                 onAddFile: { presentImporter(mode: .file) },
                 onAddFolder: { presentImporter(mode: .folder) }
             )
@@ -166,7 +211,13 @@ struct ContentView: View {
     private func handleFileResult(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            model.playSelectedFile(url)
+            // 直接选择 M3U/M3U8 走清单导入，不再落入「请改用文件夹导入」分支；
+            // 伴生文件的读取权限由 importM3UFile 内部按清单所在目录申请。
+            if ["m3u", "m3u8"].contains(url.pathExtension.lowercased()) {
+                model.importM3UFile(url)
+            } else {
+                model.playSelectedFile(url)
+            }
             selectedPage = .nowPlaying
         case .failure(let error):
             model.status = "文件选择失败：\(error.localizedDescription)"
@@ -187,8 +238,12 @@ struct ContentView: View {
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("-verify-companions") || arguments.contains("-verify-external")
             || arguments.contains("-verify-flac-natural") || arguments.contains("-verify-flac")
-            || arguments.contains("-verify-queue") || arguments.contains("-verify-queue-restore") {
+            || arguments.contains("-verify-queue") || arguments.contains("-verify-queue-restore")
+            || arguments.contains("-fingerprint-path") {
             selectedPage = .settings
+        }
+        if arguments.contains("-open-visual") {
+            selectedPage = .visual
         }
         if arguments.contains("-verify-queue") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -202,6 +257,16 @@ struct ContentView: View {
             let url = URL(fileURLWithPath: arguments[index + 1])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 model.runExternalFolderVerification(url)
+            }
+        } else if let index = arguments.firstIndex(of: "-fingerprint-path"), index + 1 < arguments.count {
+            let url = URL(fileURLWithPath: arguments[index + 1])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                model.runFingerprintVerification(url)
+            }
+        } else if let index = arguments.firstIndex(of: "-play-path"), index + 1 < arguments.count {
+            let url = URL(fileURLWithPath: arguments[index + 1])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                model.playSelectedFile(url, persist: false)
             }
         } else if arguments.contains("-restore-external") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

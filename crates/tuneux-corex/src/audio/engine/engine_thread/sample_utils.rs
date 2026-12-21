@@ -135,7 +135,8 @@ pub(super) fn push_all(producer: &mut HeapProd<f32>, samples: &[f32], channels: 
 ///   “居中”两个目标各只完成一半，已废弃。
 ///   多声道源（from>1）：原始通道原样输出，超出源通道数的复制通道
 ///   衰减 -3dB；
-/// - from > to：下混，取前 to 个通道（简化，不做加权）；
+/// - stereo → mono：左右声道平均，避免丢弃右声道信息；
+/// - 其它 from > to：保留前 to 个通道；
 /// - 相等：直接返回。
 pub(super) fn adapt_channels(samples: &[f32], from_ch: usize, to_ch: usize) -> Vec<f32> {
     if from_ch == to_ch || from_ch == 0 || to_ch == 0 {
@@ -168,6 +169,14 @@ pub(super) fn adapt_channels(samples: &[f32], from_ch: usize, to_ch: usize) -> V
                 out.push(v);
             }
         }
+    } else if from_ch == 2 && to_ch == 1 {
+        out.extend(
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|frame| (frame[0] + frame[1]) * 0.5),
+        );
     } else {
         for f in 0..frames {
             let base = f * from_ch;
@@ -209,14 +218,16 @@ mod tests {
         }
     }
 
-    /// 通道下混：stereo → mono 取第一通道，不衰减。
+    /// 通道下混：stereo → mono 取左右平均，右声道信息不得丢失。
     #[test]
-    fn adapt_channels_stereo_to_mono_takes_first() {
+    fn adapt_channels_stereo_to_mono_averages_channels() {
         let stereo = [0.8_f32, 0.2, -0.4, 0.1];
         let mono = adapt_channels(&stereo, 2, 1);
         assert_eq!(mono.len(), 2, "stereo 2 帧应下混为 2 样本");
-        assert_eq!(mono[0], 0.8);
-        assert_eq!(mono[1], -0.4);
+        assert!((mono[0] - 0.5).abs() < 1e-6);
+        assert!((mono[1] + 0.15).abs() < 1e-6);
+        let right_only = adapt_channels(&[0.0, 0.6], 2, 1);
+        assert!((right_only[0] - 0.3).abs() < 1e-6, "右声道必须参与下混");
     }
 
     /// 通道数相等：原样返回（不复制、不衰减）。

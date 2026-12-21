@@ -19,7 +19,8 @@
 #
 # 发布关卡（任一不过整单不发）：checks（格式/静态检查/测试）+
 # deny（依赖四项核查）+ build-ffmpeg（六平台组件）+ build（六平台双 TUI）+
-# build-max（六平台 GUI；历史例外标签下 skipped，同样放行）。
+# build-max（六平台 GUI）+ verify-artifacts（tag 与 dispatch 共用完整清单）。
+# release 只由推送 tag 触发；历史例外标签按各自发布面核对。
 #
 # —— Linux 构建基线 ——
 # ubuntu-latest（24.04，glibc 2.39）上直接构建的产物要求新版 glibc，
@@ -497,6 +498,7 @@ jobs:
           done
 
       - name: 打包（统一标准）
+        if: ${{ (env.TAG != 'v0.6.0' && env.TAG != 'v0.6.1') || matrix.name == 'macos-x86_64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -514,6 +516,7 @@ jobs:
             --out .
 
       - name: 校验 max 压缩包内容
+        if: ${{ (env.TAG != 'v0.6.0' && env.TAG != 'v0.6.1') || matrix.name == 'macos-x86_64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -526,6 +529,7 @@ jobs:
             tuneux-max "${{ matrix.name }}"
 
       - name: 上传产物
+        if: ${{ (env.TAG != 'v0.6.0' && env.TAG != 'v0.6.1') || matrix.name == 'macos-x86_64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64' }}
         uses: actions/upload-artifact@v4
         with:
           name: max-${{ matrix.name }}
@@ -534,49 +538,14 @@ jobs:
             tuneux-max-*.zip
           if-no-files-found: error
 
-  release:
-    name: 发布
-    needs: [build, deny, checks, build-max, build-ffmpeg]
-    # 发布环境保护：GitHub 侧 environment 首次使用时自动创建；在其上配置
-    # 必需审批人后即为人工放行关卡（手动触发任意 tag 也不再无审查直发）
-    environment: release
-    permissions:
-      contents: write
-    # build-max 在 0.5.x 与 v0.6.2 标签下主动跳过（skipped）：其余关卡全绿即可发布；
-    # 其余 v0.6+ 标签下 build-max 必须成功。
-    # 首条 startsWith(github.ref, 'refs/tags/')：仅「推送 tag」触发发布，
-    # workflow_dispatch 演练只验证构建链与产物、不创建 Release（免去演练后
-    # 手删 Release，也杜绝误批演练产物）。若确需经 dispatch 发布，去掉该条即可
-    # ——environment: release 的必需审批人仍是人工放行关卡。
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.build.result == 'success' && needs.deny.result == 'success' && needs.checks.result == 'success' && needs.build-ffmpeg.result == 'success' && (needs.build-max.result == 'success' || needs.build-max.result == 'skipped') }}
+  verify-artifacts:
+    name: 核对完整发行清单
+    needs: [build, build-max, build-ffmpeg]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build-ffmpeg.result == 'success' && (needs.build-max.result == 'success' || needs.build-max.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - name: 版本标签格式校验
-        run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
-            echo "❌ 非法版本标签：$TAG（仅允许 v0.5.5 / v0.6.0-rc.1 形式）"
-            exit 1
-          fi
-      # 发布注记要从 CHANGELOG 提取，需检出仓库（本 job 其余步骤只用产物）
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      # 版本一致性：tag 必须与三产品 Cargo.toml 的 version 完全一致——
-      # 两个版本源（关于弹窗读 CARGO_PKG_VERSION、手册读 tag）错位会让
-      # 用户看到两个版本号，发布链上机器兜底。
-      - name: 版本一致性（tag 与三产品 Cargo.toml）
-        run: |
-          VER="${TAG#v}"
-          for c in tuneux tuneux-fx tuneux-max; do
-            if ! grep -q "^version = \"$VER\"$" "crates/$c/Cargo.toml"; then
-              echo "❌ crates/$c/Cargo.toml 的 version 与 tag $TAG 不一致"
-              exit 1
-            fi
-          done
-          echo "✓ 版本一致性：三产品 Cargo.toml 与 tag 一致"
-
       - name: 下载产物
         uses: actions/download-artifact@v4
         with:
@@ -616,6 +585,54 @@ jobs:
               raise SystemExit(1)
           print(f"✓ 发布包清单完整：{len(expected)} 个")
           PY
+
+  release:
+    name: 发布
+    needs: [build, deny, checks, build-max, build-ffmpeg, verify-artifacts]
+    # 发布环境保护：GitHub 侧 environment 首次使用时自动创建；在其上配置
+    # 必需审批人后即为人工放行关卡（手动触发任意 tag 也不再无审查直发）
+    environment: release
+    permissions:
+      contents: write
+    # build-max 在 0.5.x 与 v0.6.2 标签下主动跳过（skipped）：其余关卡全绿即可发布；
+    # 其余 v0.6+ 标签下 build-max 必须成功。
+    # 首条 startsWith(github.ref, 'refs/tags/')：仅「推送 tag」触发发布，
+    # workflow_dispatch 演练只验证构建链与产物、不创建 Release（免去演练后
+    # 手删 Release，也杜绝误批演练产物）。若确需经 dispatch 发布，去掉该条即可
+    # ——environment: release 的必需审批人仍是人工放行关卡。
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.build.result == 'success' && needs.deny.result == 'success' && needs.checks.result == 'success' && needs.build-ffmpeg.result == 'success' && needs.verify-artifacts.result == 'success' && (needs.build-max.result == 'success' || needs.build-max.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: 版本标签格式校验
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "❌ 非法版本标签：$TAG（仅允许 v0.5.5 / v0.6.0-rc.1 形式）"
+            exit 1
+          fi
+      # 发布注记要从 CHANGELOG 提取，需检出仓库（本 job 其余步骤只用产物）
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # 版本一致性：tag 必须与三产品 Cargo.toml 的 version 完全一致——
+      # 两个版本源（关于弹窗读 CARGO_PKG_VERSION、手册读 tag）错位会让
+      # 用户看到两个版本号，发布链上机器兜底。
+      - name: 版本一致性（tag 与三产品 Cargo.toml）
+        run: |
+          VER="${TAG#v}"
+          for c in tuneux tuneux-fx tuneux-max; do
+            if ! grep -q "^version = \"$VER\"$" "crates/$c/Cargo.toml"; then
+              echo "❌ crates/$c/Cargo.toml 的 version 与 tag $TAG 不一致"
+              exit 1
+            fi
+          done
+          echo "✓ 版本一致性：三产品 Cargo.toml 与 tag 一致"
+
+      - name: 下载产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
 
       - name: 提取发布注记（CHANGELOG 对应版本段，去占位文案）
         env:

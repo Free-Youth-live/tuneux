@@ -13,6 +13,7 @@ pub struct Dialog {
     min_width: Option<f32>,
     max_height: Option<f32>,
     default_width: Option<f32>,
+    recenter: bool,
 }
 
 /// 新建居中弹窗。
@@ -23,6 +24,7 @@ pub fn dialog(title: impl Into<String>) -> Dialog {
         min_width: None,
         max_height: None,
         default_width: None,
+        recenter: false,
     }
 }
 
@@ -52,6 +54,12 @@ impl Dialog {
         self
     }
 
+    /// 本次打开时重新居中；打开后仍可拖动，不影响下次打开。
+    pub fn recenter(mut self, value: bool) -> Self {
+        self.recenter = value;
+        self
+    }
+
     /// 显示弹窗，返回内容闭包的结果（窗口被关闭时 None）。
     pub fn show<R>(
         self,
@@ -59,13 +67,23 @@ impl Dialog {
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<R> {
         let center = ctx.input(|input| input.screen_rect().center());
-        // default_pos 指定的是窗口「pivot 点」的位置：默认 pivot=左上角，
-        // 只写 default_pos(center) 会把左上角钉在屏幕中心（弹窗偏右下）。
-        // 配 pivot=中心 才真正居中；pivot 不同于 anchor，不逐帧钉死，仍可拖动。
-        let mut window = egui::Window::new(self.title)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(center)
-            .collapsible(self.collapsible);
+        let palette = crate::theme::Palette::current(ctx);
+        let custom_colors = palette.dialog_bg != palette.bg || palette.dialog_fg != palette.fg;
+        let title = egui::RichText::new(self.title);
+        let title = if custom_colors {
+            title.color(palette.dialog_fg)
+        } else {
+            title
+        };
+        // default_pos 只影响无记忆状态的首帧；recenter 用中心锚点强制
+        // 本次打开居中，后续帧仍允许拖动，不把左上角误放在中心。
+        let mut window = egui::Window::new(title).pivot(egui::Align2::CENTER_CENTER);
+        if self.recenter {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        } else {
+            window = window.default_pos(center);
+        }
+        let mut window = window.collapsible(self.collapsible);
         if let Some(width) = self.min_width {
             window = window.min_width(width);
         }
@@ -75,8 +93,38 @@ impl Dialog {
         if let Some(width) = self.default_width {
             window = window.default_width(width);
         }
+        if custom_colors {
+            window = window.frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(palette.dialog_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border)),
+            );
+        }
         window
-            .show(ctx, add_contents)
+            .show(ctx, |ui| {
+                if custom_colors {
+                    let visuals = &mut ui.style_mut().visuals;
+                    visuals.panel_fill = palette.dialog_bg;
+                    visuals.window_fill = palette.dialog_bg;
+                    visuals.extreme_bg_color = palette.dialog_bg;
+                    visuals.override_text_color = Some(palette.dialog_fg);
+                    visuals.selection.bg_fill = palette.border;
+                    visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.dialog_fg);
+                    for widget in [
+                        &mut visuals.widgets.noninteractive,
+                        &mut visuals.widgets.inactive,
+                        &mut visuals.widgets.hovered,
+                        &mut visuals.widgets.active,
+                        &mut visuals.widgets.open,
+                    ] {
+                        widget.bg_fill = palette.dialog_bg;
+                        widget.weak_bg_fill = palette.dialog_bg;
+                        widget.fg_stroke = egui::Stroke::new(1.0_f32, palette.dialog_fg);
+                        widget.bg_stroke = egui::Stroke::new(1.0_f32, palette.border);
+                    }
+                }
+                add_contents(ui)
+            })
             .and_then(|response| response.inner)
     }
 }
@@ -91,11 +139,39 @@ mod tests {
             .collapsible(false)
             .min_width(320.0)
             .max_height(480.0)
-            .default_width(400.0);
+            .default_width(400.0)
+            .recenter(true);
         assert_eq!(dialog.title, "测试");
         assert!(!dialog.collapsible);
         assert_eq!(dialog.min_width, Some(320.0));
         assert_eq!(dialog.max_height, Some(480.0));
         assert_eq!(dialog.default_width, Some(400.0));
+        assert!(dialog.recenter);
+    }
+
+    #[test]
+    fn recentered_dialog_has_screen_centered_rect() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            // 离屏逐帧驱动：只关心弹窗矩形，不消费本帧的绘制输出与平台事件。
+            let _ = ctx.run(input.clone(), |ctx| {
+                let _ = dialog("关于")
+                    .default_width(560.0)
+                    .recenter(true)
+                    .show(ctx, |_| {});
+            });
+        }
+        let rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("关于")))
+            .expect("关于弹窗矩形");
+        assert!((rect.center().x - 600.0).abs() < 1.0, "rect={rect:?}");
+        assert!((rect.center().y - 400.0).abs() < 1.0, "rect={rect:?}");
     }
 }

@@ -1,62 +1,34 @@
 package tuneux.android.stage0.ui
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
-import java.io.File
 import tuneux.android.stage0.EffectsStore
 import tuneux.android.stage0.EngineHolder
-import tuneux.android.stage0.FavoritesStore
-import tuneux.android.stage0.LibraryStore
-import tuneux.android.stage0.NowPlayingAssets
-import tuneux.android.stage0.NowPlayingStore
-import tuneux.android.stage0.PlaylistState
-import tuneux.android.stage0.PlaylistStore
-import tuneux.android.stage0.SettingsStore
-import uniffi.tuneux_ffilayerx.TrackMetadata
 
-// 音效面板（EQ 十段 / 压缩器五参数，直写 corex 槽位）。
+// 音效面板（EQ 十段 / 压缩器五参数，直写 corex 槽位并跨进程持久化）。
 @Composable
 fun EffectsPage(modifier: Modifier) {
-    var tab by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    var eqOn by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(EffectsStore.eqOn) }
-    var presetIndex by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    var presetRevision by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    var compRevision by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    var dirty by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        EffectsStore.load(context)
+    }
+    val state by EffectsStore.state.collectAsState()
+    var tab by remember { mutableIntStateOf(0) }
+    var saveDialogOpen by remember { mutableStateOf(false) }
+    var presetInput by remember { mutableStateOf("") }
+    var presetError by remember { mutableStateOf<String?>(null) }
     val snapshot by EngineHolder.snapshot.collectAsState()
-    val gains = EffectsStore.eqGains
-    val freqs = EffectsStore.eqFreqs()
-    val presets = listOf(
-        "平坦" to floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
-        "低音增强" to floatArrayOf(5f, 4f, 3f, 2f, 1f, 0f, 0f, 0f, 0f, 0f),
-        "人声" to floatArrayOf(0f, 0f, 1f, 2f, 3f, 3f, 2f, 1f, 0f, -1f),
-        "高音增强" to floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 1f, 2f, 3f, 4f),
-    )
-    // 预设英文名（与中文逐项对应，仅显示用；预设数据本身保持中文键）。
-    val presetNames = listOf("Flat", "Bass boost", "Vocal", "Treble boost")
+    val freqs = remember { EffectsStore.eqFreqs() }
+    val activePreset = state.presets.firstOrNull { it.name == state.activePresetName }
+        ?: state.presets.first()
 
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -75,65 +47,69 @@ fun EffectsPage(modifier: Modifier) {
                 (snapshot?.srcChannels?.let { "$it ${tr("声道", "ch")}" } ?: tr("未知声道", "Unknown ch")),
             style = MaterialTheme.typography.bodySmall,
         )
-        if (dirty) {
-            Text(tr("有未保存修改", "Unsaved changes"), color = MaterialTheme.colorScheme.tertiary)
+        val presetLabel = tr(activePreset.name, activePreset.englishName)
+        if (state.dirty) {
+            Text(
+                tr("有未保存修改（基于：$presetLabel）", "Unsaved changes (based on: $presetLabel)"),
+                color = MaterialTheme.colorScheme.tertiary,
+                style = MaterialTheme.typography.bodySmall,
+            )
         } else {
-            Text(tr("预设：", "Preset: ") + tr(presets[presetIndex].first, presetNames[presetIndex]), style = MaterialTheme.typography.bodySmall)
+            Text(
+                tr("预设：$presetLabel", "Preset: $presetLabel"),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(vertical = 4.dp),
+        ) {
+            Button(onClick = { EffectsStore.cyclePreset(context) }) {
+                Text(tr("切换预设", "Next preset"))
+            }
+            Button(onClick = {
+                presetInput = if (activePreset.builtIn) "" else activePreset.name
+                presetError = null
+                saveDialogOpen = true
+            }) {
+                Text(tr("保存预设", "Save preset"))
+            }
+            if (!activePreset.builtIn) {
+                OutlinedButton(onClick = { EffectsStore.deleteCustomPreset(activePreset.name, context) }) {
+                    Text(tr("删除预设", "Delete"))
+                }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = {
-                presetIndex = (presetIndex + 1) % presets.size
-                presets[presetIndex].second.forEachIndexed { band, gain ->
-                    EffectsStore.setEqGain(band, gain)
-                }
-                presetRevision++
-                dirty = false
-            }) { Text(tr("切换预设", "Next preset")) }
-            Button(onClick = {
-                (0..2).forEach { band -> EffectsStore.setEqGain(band, gains[band] + 2f) }
-                presetRevision++
-                dirty = true
-            }) { Text(tr("低音+", "Bass+")) }
-            Button(onClick = {
-                (7..9).forEach { band -> EffectsStore.setEqGain(band, gains[band] + 2f) }
-                presetRevision++
-                dirty = true
-            }) { Text(tr("高音+", "Treble+")) }
+            Button(onClick = { EffectsStore.boostBands(0..2, 2f, context) }) {
+                Text(tr("低音+", "Bass+"))
+            }
+            Button(onClick = { EffectsStore.boostBands(7..9, 2f, context) }) {
+                Text(tr("高音+", "Treble+"))
+            }
             Button(onClick = {
                 tab = 1
-                EffectsStore.setCompParam("threshold", -8f)
-                EffectsStore.setCompParam("ratio", 12f)
-                EffectsStore.setCompParam("attack_ms", 5f)
-                EffectsStore.setCompParam("release_ms", 80f)
-                EffectsStore.setCompParam("makeup", 3f)
-                compRevision++
-                dirty = true
-            }) { Text(tr("限幅", "Limiter")) }
+                EffectsStore.applyLimiter(context)
+            }) {
+                Text(tr("限幅", "Limiter"))
+            }
         }
         if (tab == 0) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("启用 EQ", "Enable EQ"))
-                androidx.compose.material3.Switch(
-                    checked = eqOn,
-                    onCheckedChange = {
-                        eqOn = it
-                        EffectsStore.setEqEnabled(it)
-                    },
+                Switch(
+                    checked = state.eqOn,
+                    onCheckedChange = { EffectsStore.setEqEnabled(it, context) },
                 )
             }
             LazyColumn {
-                items(freqs.size, key = { band -> "$presetRevision-$band" }) { band ->
-                    var gain by androidx.compose.runtime.remember {
-                        androidx.compose.runtime.mutableFloatStateOf(gains[band])
-                    }
+                items(freqs.size, key = { band -> "${state.revision}-$band" }) { band ->
+                    val gain = state.eqGains.getOrElse(band) { 0f }
                     Text("${freqs[band].toInt()} Hz：${"%.1f".format(gain)} dB")
                     Slider(
                         value = gain,
-                        onValueChange = {
-                            gain = it
-                            EffectsStore.setEqGain(band, it)
-                            dirty = true
-                        },
+                        onValueChange = { EffectsStore.setEqGain(band, it, persist = false, context = context) },
+                        onValueChangeFinished = { EffectsStore.persistCurrent(context) },
                         valueRange = -12f..12f,
                     )
                 }
@@ -144,39 +120,85 @@ fun EffectsPage(modifier: Modifier) {
                 val label: String,
                 val min: Float,
                 val max: Float,
-                val initial: Float,
+                val value: Float,
             )
-            val current = EffectsStore.compParams()
-            // 范围与 corex compressor.rs 的公开常量一致；初值直接回读当前槽位。
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("启用压缩器", "Enable compressor"))
+                Switch(
+                    checked = state.compOn,
+                    onCheckedChange = { EffectsStore.setCompEnabled(it, context) },
+                )
+            }
+            // 范围与 corex compressor.rs 的公开常量一致；数值与持久化状态同步。
             val params = listOf(
-                CompParam("threshold", tr("阈值 dB", "Threshold dB"), -60f, 0f, current?.threshold ?: -20f),
-                CompParam("ratio", tr("压缩比", "Ratio"), 1f, 20f, current?.ratio ?: 4f),
-                CompParam("attack_ms", tr("启动 ms", "Attack ms"), 0.1f, 1000f, current?.attackMs ?: 10f),
-                CompParam("release_ms", tr("释放 ms", "Release ms"), 1f, 5000f, current?.releaseMs ?: 100f),
-                CompParam("makeup", tr("补偿 dB", "Makeup dB"), -20f, 20f, current?.makeup ?: 0f),
+                CompParam("threshold", tr("阈值 dB", "Threshold dB"), -60f, 0f, state.threshold),
+                CompParam("ratio", tr("压缩比", "Ratio"), 1f, 20f, state.ratio),
+                CompParam("attack_ms", tr("启动 ms", "Attack ms"), 0.1f, 1000f, state.attackMs),
+                CompParam("release_ms", tr("释放 ms", "Release ms"), 1f, 5000f, state.releaseMs),
+                CompParam("makeup", tr("补偿 dB", "Makeup dB"), -20f, 20f, state.makeup),
             )
             LazyColumn {
                 items(
                     params.size,
-                    key = { index -> "${EffectsStore.compSlot}:${params[index].name}:$compRevision" },
+                    key = { index -> "${params[index].name}:${state.revision}" },
                 ) { index ->
-                    val (name, label, min, max, initial) = params[index]
-                    var value by androidx.compose.runtime.remember {
-                        androidx.compose.runtime.mutableFloatStateOf(initial)
-                    }
-                    Text("$label：${"%.1f".format(value)}")
+                    val param = params[index]
+                    Text("${param.label}：${"%.1f".format(param.value)}")
                     Slider(
-                        value = value,
+                        value = param.value,
                         onValueChange = {
-                            value = it
-                            EffectsStore.setCompParam(name, it)
-                            dirty = true
+                            EffectsStore.setCompParam(param.name, it, persist = false, context = context)
                         },
-                        valueRange = min..max,
+                        onValueChangeFinished = { EffectsStore.persistCurrent(context) },
+                        valueRange = param.min..param.max,
                     )
                 }
             }
         }
+    }
+
+    if (saveDialogOpen) {
+        val emptyNameMsg = tr("请输入预设名称", "Enter a preset name")
+        val builtInConflictMsg = tr("不能覆盖内置预设名", "Cannot overwrite a built-in preset")
+        AlertDialog(
+            onDismissRequest = { saveDialogOpen = false },
+            title = { Text(tr("保存音效预设", "Save effect preset")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = presetInput,
+                        onValueChange = {
+                            presetInput = it
+                            presetError = null
+                        },
+                        singleLine = true,
+                        label = { Text(tr("预设名称", "Preset name")) },
+                    )
+                    presetError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = presetInput.trim()
+                    if (trimmed.isEmpty()) {
+                        presetError = emptyNameMsg
+                    } else if (!EffectsStore.saveCustomPreset(trimmed, context)) {
+                        presetError = builtInConflictMsg
+                    } else {
+                        saveDialogOpen = false
+                    }
+                }) {
+                    Text(tr("保存", "Save"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { saveDialogOpen = false }) {
+                    Text(tr("取消", "Cancel"))
+                }
+            },
+        )
     }
 }
 

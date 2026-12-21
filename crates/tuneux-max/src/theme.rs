@@ -1,6 +1,6 @@
 //! # 主题：终端原生 + 皮肤插件
 //!
-//! 默认是「终端原生」：不铺品牌底色、跟随系统深浅色，选中反白。
+//! 默认是「终端原生」：固定黑底白字、选中反白；警告与错误保留语义色。
 //! 皮肤插件（WASM，theme 能力）注册的调色板文本可切换为显式配色；
 //! 两者共用同一套取色令牌 [`Palette`]。
 //!
@@ -29,6 +29,10 @@ pub struct Skin {
     pub menu_bg: Option<Color32>,
     /// 菜单文字。
     pub menu_fg: Option<Color32>,
+    /// 普通弹窗底色；缺省跟随主面板。
+    pub dialog_bg: Option<Color32>,
+    /// 普通弹窗文字；缺省跟随主前景。
+    pub dialog_fg: Option<Color32>,
     /// 快捷键键名色。
     pub key: Option<Color32>,
     /// 直通技术参数色。
@@ -61,15 +65,51 @@ pub struct Skin {
     pub monochrome: bool,
     /// 反射屏封面（皮肤键 `dim_screen`）。
     pub dim_screen: bool,
-    /// 播放态语义色（暂不接皮肤键；恒回落绿色）。
+    /// 播放态语义色（暂不接皮肤键；默认绿色，灰白/暗彩使用各自主前景）。
     pub playing: Option<Color32>,
 }
 
 /// 内置藏青的显示名，与 fx 配置口径一致。
 pub const NAVY_NAME: &str = "藏青";
 
+pub const STN_INK: Color32 = Color32::from_rgb(0x1a, 0x23, 0x18);
+pub const STN_DARK: Color32 = Color32::from_rgb(0x4a, 0x5d, 0x43);
+pub const STN_LIGHT: Color32 = Color32::from_rgb(0x7d, 0x90, 0x70);
+pub const STN_BACKGROUND: Color32 = Color32::from_rgb(0xa8, 0xb8, 0x90);
+
+pub fn is_stn_graywhite(skin: &Skin) -> bool {
+    skin.name == "灰白"
+}
+
+/// 灰白与暗彩共用点阵 STN 渲染；封面量化和宿主配色仍分别处理。
+pub fn uses_stn_rendering(skin: &Skin) -> bool {
+    matches!(skin.name.as_str(), "灰白" | "暗彩")
+}
+
+/// max 灰白视觉试验的宿主覆盖；不修改签名皮肤资产。
+pub fn configure_stn_graywhite(skin: &mut Skin) {
+    skin.bg = Some(STN_BACKGROUND);
+    skin.fg = Some(STN_INK);
+    skin.border = Some(STN_DARK);
+    skin.menu_bg = Some(STN_BACKGROUND);
+    skin.menu_fg = Some(STN_INK);
+    skin.key = Some(STN_DARK);
+    skin.passthrough = Some(STN_INK);
+    skin.dim = Some(STN_DARK);
+    skin.bar = Some(STN_DARK);
+    skin.peak = Some(STN_INK);
+    skin.level_low = Some(STN_INK);
+    skin.level_mid = Some(STN_INK);
+    skin.level_high = Some(STN_INK);
+    skin.band_low = Some(STN_INK);
+    skin.band_mid = Some(STN_INK);
+    skin.band_high = Some(STN_INK);
+    skin.grid = Some(STN_LIGHT);
+    skin.playing = Some(STN_INK);
+}
+
 impl Skin {
-    fn named(name: &str) -> Self {
+    pub(crate) fn named(name: &str) -> Self {
         Self {
             name: name.to_string(),
             bg: None,
@@ -77,6 +117,8 @@ impl Skin {
             border: None,
             menu_bg: None,
             menu_fg: None,
+            dialog_bg: None,
+            dialog_fg: None,
             key: None,
             passthrough: None,
             dim: None,
@@ -156,6 +198,14 @@ impl Skin {
                 }
                 "menu_fg" => {
                     skin.menu_fg = parsed;
+                    any = true;
+                }
+                "dialog_bg" => {
+                    skin.dialog_bg = parsed;
+                    any = true;
+                }
+                "dialog_fg" => {
+                    skin.dialog_fg = parsed;
                     any = true;
                 }
                 "fkey_num" => {
@@ -255,6 +305,8 @@ impl Skin {
             border: self.border.unwrap_or(fg),
             menu_bg: self.menu_bg.unwrap_or(bg),
             menu_fg: self.menu_fg.unwrap_or(fg),
+            dialog_bg: self.dialog_bg.unwrap_or(bg),
+            dialog_fg: self.dialog_fg.unwrap_or(fg),
             key: self.key.unwrap_or(dim),
             passthrough: self.passthrough.unwrap_or(Color32::WHITE),
             playing: self.playing.unwrap_or(Color32::GREEN),
@@ -290,6 +342,10 @@ pub struct Palette {
     pub menu_bg: Color32,
     /// 菜单栏文字色。
     pub menu_fg: Color32,
+    /// 普通弹窗底色。
+    pub dialog_bg: Color32,
+    /// 普通弹窗文字色。
+    pub dialog_fg: Color32,
     /// 功能键号色。
     pub key: Color32,
     /// 直通技术参数色。
@@ -336,10 +392,12 @@ impl Palette {
             border: fg,
             menu_bg: visuals.panel_fill,
             menu_fg: fg,
+            dialog_bg: visuals.panel_fill,
+            dialog_fg: fg,
             key: dim,
             passthrough: Color32::WHITE,
             playing: Color32::GREEN,
-            bar: fg,
+            bar: dim,
             peak: fg,
             level_low: fg,
             level_mid: fg,
@@ -369,7 +427,7 @@ pub fn active_skin() -> Option<Skin> {
     SKIN.lock().ok().and_then(|guard| guard.clone())
 }
 
-/// 构造指定深浅档位的终端原生 `Visuals`（纯函数，可单测）。
+/// 构造指定深浅档位的系统基底（供 `bg=none` 皮肤跟随系统）。
 pub fn terminal_visuals(mode: Theme) -> Visuals {
     let mut visuals = match mode {
         Theme::Dark => Visuals::dark(),
@@ -382,18 +440,62 @@ pub fn terminal_visuals(mode: Theme) -> Visuals {
     visuals
 }
 
-/// 应用终端原生主题：两槽位写入 + 跟随系统深浅色。
+fn terminal_native_visuals() -> Visuals {
+    let mut visuals = Visuals::dark();
+    let bg = Color32::BLACK;
+    let fg = Color32::WHITE;
+    visuals.panel_fill = bg;
+    visuals.window_fill = bg;
+    visuals.extreme_bg_color = bg;
+    visuals.faint_bg_color = bg;
+    visuals.code_bg_color = bg;
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.fg_stroke = Stroke::new(1.0_f32, fg);
+        widget.bg_fill = bg;
+        widget.weak_bg_fill = bg;
+    }
+    visuals.selection.bg_fill = fg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, bg);
+    visuals.hyperlink_color = fg;
+    visuals
+}
+
+fn apply_typography_to_style(style: &mut egui::Style, stn: bool) {
+    let defaults = egui::Style::default();
+    for (name, font) in &mut style.text_styles {
+        if let Some(default) = defaults.text_styles.get(name) {
+            font.size = default.size + if stn { 2.0 } else { 0.0 };
+        }
+    }
+}
+
+fn apply_typography(ctx: &egui::Context, stn: bool) {
+    let mut style = ctx.style().as_ref().clone();
+    apply_typography_to_style(&mut style, stn);
+    ctx.set_style(style);
+}
+
+/// 应用终端原生主题：固定黑底白字，选中反白，不跟随系统浅色。
 pub fn apply(ctx: &egui::Context) {
     if let Ok(mut guard) = SKIN.lock() {
         *guard = None;
     }
-    ctx.set_visuals_of(Theme::Dark, terminal_visuals(Theme::Dark));
-    ctx.set_visuals_of(Theme::Light, terminal_visuals(Theme::Light));
-    ctx.set_theme(ThemePreference::System);
+    let visuals = terminal_native_visuals();
+    ctx.set_visuals_of(Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(Theme::Light, visuals);
+    ctx.set_theme(ThemePreference::Dark);
+    apply_typography(ctx, false);
 }
 
 /// 应用皮肤：显式底色固定配色；`bg=none` 跟随系统深浅色并保留其余皮肤配置。
 pub fn apply_skin(ctx: &egui::Context, skin: &Skin) {
+    let stn = uses_stn_rendering(skin);
     if let Ok(mut guard) = SKIN.lock() {
         *guard = Some(skin.clone());
     }
@@ -409,6 +511,7 @@ pub fn apply_skin(ctx: &egui::Context, skin: &Skin) {
         ctx.set_visuals_of(Theme::Light, light);
         ctx.set_theme(ThemePreference::System);
     }
+    apply_typography(ctx, stn);
 }
 
 /// 由皮肤构造 `Visuals`（显式底色使用对应深 / 浅基底）。
@@ -445,6 +548,32 @@ pub fn skin_visuals_with_base(skin: &Skin, base: Visuals) -> Visuals {
     visuals.selection.stroke = Stroke::new(1.0_f32, palette.bg);
     visuals.hyperlink_color = palette.bar;
     visuals
+}
+
+/// 同时配置菜单栏与下拉层；未定制菜单的皮肤保留原选中反白。
+pub fn apply_menu_style(style: &mut egui::Style, palette: Palette) {
+    let custom_colors = palette.menu_bg != palette.bg || palette.menu_fg != palette.fg;
+    let visuals = &mut style.visuals;
+    visuals.window_fill = palette.menu_bg;
+    visuals.override_text_color = Some(palette.menu_fg);
+    if !custom_colors {
+        return;
+    }
+    visuals.panel_fill = palette.menu_bg;
+    visuals.selection.bg_fill = palette.dialog_bg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.dialog_fg);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.bg_fill = palette.menu_bg;
+        widget.weak_bg_fill = palette.menu_bg;
+        widget.fg_stroke = Stroke::new(1.0_f32, palette.menu_fg);
+        widget.bg_stroke = Stroke::new(1.0_f32, palette.border);
+    }
 }
 
 /// 解析布尔键值（皮肤文本口径：true/1/yes/on 为真，其余为假）。
@@ -498,7 +627,24 @@ fn shade(color: Color32, delta: i32) -> Color32 {
 }
 
 /// 按 fx 同一公式映射封面像素：单色明暗或反射屏低饱和映射，保留原 alpha。
+#[cfg(test)]
 pub fn cover_pixel(skin: &Skin, r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    cover_pixel_at(skin, [r, g, b, a], 0, 0, 1, 1)
+}
+
+/// 带坐标的封面映射；灰白试验额外使用四级 STN 量化、抖动、网格与暗角。
+pub fn cover_pixel_at(
+    skin: &Skin,
+    pixel: [u8; 4],
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> Color32 {
+    let [r, g, b, a] = pixel;
+    if is_stn_graywhite(skin) {
+        return stn_cover_pixel(pixel, x, y, width, height);
+    }
     let palette = skin.palette();
     let luminance = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
     let (red, green, blue) = if skin.monochrome {
@@ -535,6 +681,34 @@ pub fn cover_pixel(skin: &Skin, r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(red, green, blue, a)
 }
 
+fn stn_cover_pixel(pixel: [u8; 4], x: usize, y: usize, width: usize, height: usize) -> Color32 {
+    const BAYER_4: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    const LEVELS: [Color32; 4] = [STN_INK, STN_DARK, STN_LIGHT, STN_BACKGROUND];
+    let [r, g, b, a] = pixel;
+    if a <= 128 {
+        return Color32::from_rgba_unmultiplied(
+            STN_BACKGROUND.r(),
+            STN_BACKGROUND.g(),
+            STN_BACKGROUND.b(),
+            a,
+        );
+    }
+    let mut luminance = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+    let nx = (x as f32 + 0.5) / width.max(1) as f32 * 2.0 - 1.0;
+    let ny = (y as f32 + 0.5) / height.max(1) as f32 * 2.0 - 1.0;
+    let edge = (nx * nx + ny * ny).sqrt().clamp(0.0, 1.0);
+    luminance *= 1.0 - 0.12 * edge * edge;
+    if x.is_multiple_of(3) || y.is_multiple_of(3) {
+        luminance *= 0.96;
+    }
+    let threshold = BAYER_4[(y % 4) * 4 + x % 4] as f32 / 16.0;
+    let level = (luminance * 3.0 + (threshold - 0.5) * 0.8)
+        .round()
+        .clamp(0.0, 3.0) as usize;
+    let color = LEVELS[level];
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +724,36 @@ mod tests {
                 "选中描边应取底色"
             );
         }
+    }
+
+    #[test]
+    fn terminal_native_is_fixed_black_and_white() {
+        let visuals = terminal_native_visuals();
+        assert_eq!(visuals.panel_fill, Color32::BLACK);
+        assert_eq!(visuals.window_fill, Color32::BLACK);
+        assert_eq!(
+            visuals.widgets.noninteractive.fg_stroke.color,
+            Color32::WHITE
+        );
+        assert_eq!(visuals.selection.bg_fill, Color32::WHITE);
+        assert_eq!(visuals.selection.stroke.color, Color32::BLACK);
+        let palette = Palette::from_visuals(&visuals);
+        assert_eq!(palette.peak, Color32::WHITE);
+        assert_eq!(palette.bar, palette.dim);
+        assert_ne!(palette.bar, palette.peak);
+    }
+
+    #[test]
+    fn stn_typography_enlarges_and_resets_standard_sizes() {
+        let mut style = egui::Style::default();
+        let body = style.text_styles[&egui::TextStyle::Body].size;
+        apply_typography_to_style(&mut style, true);
+        assert_eq!(style.text_styles[&egui::TextStyle::Body].size, body + 2.0);
+        apply_typography_to_style(&mut style, false);
+        assert_eq!(style.text_styles[&egui::TextStyle::Body].size, body);
+        assert!(uses_stn_rendering(&Skin::named("灰白")));
+        assert!(uses_stn_rendering(&Skin::named("暗彩")));
+        assert!(!uses_stn_rendering(&Skin::named("深蓝")));
     }
 
     #[test]
@@ -578,6 +782,15 @@ mod tests {
         let palette = skin.palette();
         assert_eq!(palette.bg, Color32::BLACK);
         assert_eq!(palette.sel_bg, palette.fg, "皮肤同样选中反白");
+        assert_eq!(palette.dialog_bg, palette.bg);
+        assert_eq!(palette.dialog_fg, palette.fg);
+    }
+
+    #[test]
+    fn parse_skin_reads_dialog_colors() {
+        let skin = Skin::parse("dialog_bg=#aaaaaa\ndialog_fg=black", "x").expect("应解析成功");
+        assert_eq!(skin.dialog_bg, Some(Color32::from_rgb(0xaa, 0xaa, 0xaa)));
+        assert_eq!(skin.dialog_fg, Some(Color32::BLACK));
     }
 
     #[test]
@@ -711,6 +924,26 @@ mod tests {
             cover_pixel(&skin, 0, 0, 0, 0),
             Color32::from_rgba_unmultiplied(255, 255, 255, 0)
         );
+    }
+
+    #[test]
+    fn stn_graywhite_uses_four_level_dithered_cover() {
+        let mut skin = Skin::parse("name=灰白\nmonochrome=true", "灰白").expect("应解析成功");
+        configure_stn_graywhite(&mut skin);
+        assert!(is_stn_graywhite(&skin));
+        assert_eq!(skin.palette().bg, STN_BACKGROUND);
+        assert_eq!(skin.palette().fg, STN_INK);
+        assert_eq!(skin.palette().peak, STN_INK);
+        assert!(luminance(skin.palette().peak) < luminance(skin.palette().bar));
+        assert_eq!(stn_cover_pixel([0, 0, 0, 255], 1, 1, 3, 3), STN_INK);
+        assert_eq!(
+            stn_cover_pixel([255, 255, 255, 255], 1, 1, 3, 3),
+            STN_BACKGROUND
+        );
+        assert_eq!(stn_cover_pixel([255, 255, 255, 0], 1, 1, 3, 3).a(), 0);
+        let first = stn_cover_pixel([128, 128, 128, 255], 1, 1, 9, 9);
+        let second = stn_cover_pixel([128, 128, 128, 255], 2, 1, 9, 9);
+        assert_ne!(first, second, "Bayer 相邻像素应产生不同灰阶");
     }
 
     #[test]

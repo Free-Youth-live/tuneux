@@ -183,6 +183,19 @@ fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
+/// 首次启动的默认浏览目录：各系统的「音乐」文件夹。
+///
+/// Windows 走已知文件夹接口（FOLDERID_Music，用户在文件夹属性里改过位置会跟随，
+/// 不是写死的 `C:\Users\<用户>\Music`）；Linux 读 `XDG_MUSIC_DIR`，macOS 为 `~/Music`。
+/// 系统给不出音乐目录时退到主目录下的 `Music`，再退主目录，最后当前目录兜底。
+/// 目录是否存在不由本函数判断：`FsBrowser::open` 进不去会逐级回退到主目录 / 当前目录。
+pub fn default_music_dir() -> PathBuf {
+    dirs::audio_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Music")))
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +225,20 @@ mod tests {
     fn is_writable_on_nonexistent_dir() {
         let dir = std::env::temp_dir().join("tuneux_commonx_no_such_dir_12345");
         assert!(!is_writable(&dir), "不存在的目录应判定为不可写");
+    }
+
+    /// 默认浏览目录：优先系统登记的音乐目录（用户改过位置也跟随），
+    /// 系统给不出时退主目录下的 Music，再退主目录。
+    #[test]
+    fn default_music_dir_prefers_system_music_folder() {
+        let dir = super::default_music_dir();
+        if let Some(audio) = dirs::audio_dir() {
+            assert_eq!(dir, audio, "有系统音乐目录时必须原样采用");
+        } else if let Some(home) = dirs::home_dir() {
+            assert!(dir == home.join("Music") || dir == home);
+        } else {
+            assert_eq!(dir, std::path::PathBuf::from("."));
+        }
     }
 
     #[test]

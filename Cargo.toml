@@ -39,7 +39,7 @@ ed25519-dalek = "3"
 ratatui = { version = "0.30.2", default-features = false }
 unicode-width = "0.1"
 crossterm = "0.28"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 # GUI（tuneux-max）：egui 生态官方壳（winit 窗口 + wgpu/glow 渲染）
 eframe = "0.32"
 # 配置文件

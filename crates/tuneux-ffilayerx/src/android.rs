@@ -28,6 +28,7 @@ pub extern "system" fn Java_tuneux_android_stage0_NativeInit_init(
     _class: JObject,
     context: JObject,
 ) -> jint {
+    super::native_ffmpeg::install();
     if INITIALIZED.load(Ordering::Acquire) {
         return 0;
     }

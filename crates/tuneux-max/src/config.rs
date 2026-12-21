@@ -26,7 +26,8 @@ pub struct Config {
     pub volume: f32,
     /// 循环模式。
     pub repeat: RepeatMode,
-    /// 随机模式（沿用 mediax 口径：off / tracks / true_random / albums）。
+    /// 随机模式：全局档沿用 mediax（off / tracks / true_random / albums），
+    /// max 另有范围随机档 artist / genre。
     pub shuffle_mode: String,
     /// ReplayGain 响度归一开关（默认关闭）。
     pub replay_gain: bool,
@@ -36,10 +37,20 @@ pub struct Config {
     pub lang: String,
     /// 当前选中皮肤名（默认终端原生；持久化，启动 / 重载后按名恢复）。
     pub skin: String,
+    /// VU 表盘选择：auto 跟随皮肤，或 warm / precision / amber。
+    pub vu_face: String,
+    /// 平均 VU 的 0 VU 校准基准（仅允许 -18 / -20 dBFS）。
+    pub meter_reference_db: i32,
     /// 播放列表显示模式（默认按专辑分组；g 键切换，持久化）。
     pub playlist_view: PlaylistView,
     /// 上次浏览目录。
     pub last_dir: Option<PathBuf>,
+    /// 最近添加或打开的文件，最多 10 条。
+    pub recent_files: Vec<PathBuf>,
+    /// 最近添加或打开的文件夹，最多 10 条。
+    pub recent_folders: Vec<PathBuf>,
+    /// 最近使用的内部播放列表名，最多 10 条。
+    pub recent_playlist_names: Vec<String>,
     /// 浏览器/播放列表横向比例（0.15–0.6）。
     pub browser_ratio: f32,
     /// 是否启用系统媒体键。
@@ -48,7 +59,7 @@ pub struct Config {
     pub keymap: HashMap<String, String>,
 }
 
-/// keymap 合法动作白名单（与 fx 对齐的可用子集）。
+/// keymap 合法动作白名单（通用动作名 + max 旧别名）。
 pub const KEYMAP_ACTIONS: &[&str] = &[
     "toggle_play",
     "next",
@@ -58,15 +69,17 @@ pub const KEYMAP_ACTIONS: &[&str] = &[
     "cycle_repeat",
     "toggle_shuffle",
     "toggle_browser",
+    "cycle_cover",
     "toggle_cover",
     "toggle_lyrics",
+    "cycle_visual",
     "cycle_spectrum",
     "cycle_medium",
     "toggle_group_view",
 ];
 
-/// 保留键：退出路径不可被自定义映射覆盖。
-pub const RESERVED_KEYS: &[&str] = &["q", "ctrl+q"];
+/// 保留键：退出与 M3U 快捷入口不可被自定义映射覆盖。
+pub const RESERVED_KEYS: &[&str] = &["q", "ctrl+c", "ctrl+q", "ctrl+s", "ctrl+o"];
 
 impl Default for Config {
     fn default() -> Self {
@@ -78,8 +91,13 @@ impl Default for Config {
             playback_medium: "none".to_string(),
             lang: "zh".to_string(),
             skin: "终端原生".to_string(),
+            vu_face: "auto".to_string(),
+            meter_reference_db: -18,
             playlist_view: PlaylistView::ByAlbum,
             last_dir: None,
+            recent_files: Vec::new(),
+            recent_folders: Vec::new(),
+            recent_playlist_names: Vec::new(),
             browser_ratio: 0.3,
             media_keys_enabled: true,
             keymap: HashMap::new(),
@@ -95,6 +113,26 @@ pub fn config_path() -> PathBuf {
 /// 播放状态文件路径。
 pub fn state_path() -> PathBuf {
     tuneux_commonx::portable_path("tuneux-max-playlist.toml", "tuneux-max")
+}
+
+/// 诊断日志路径：macOS 优先 .app 同级，避免改写签名 bundle；其余沿用便携路径。
+pub fn diagnostic_log_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe() {
+        let is_app_bundle = exe
+            .ancestors()
+            .nth(3)
+            .is_some_and(|path| path.extension().is_some_and(|ext| ext == "app"));
+        if is_app_bundle {
+            if let Some(parent) = exe.ancestors().nth(4) {
+                let candidate = parent.join("tuneux-max.log");
+                if candidate.exists() || tuneux_commonx::path::is_writable(parent) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    tuneux_commonx::portable_path("tuneux-max.log", "tuneux-max")
 }
 
 /// 加载配置并报告损坏状态，供启动界面提示。
@@ -113,6 +151,8 @@ fn load_config_from(path: &Path, locked: &AtomicBool) -> (Config, LoadStatus) {
         None => (Config::default(), LoadStatus::Missing),
     };
     validate_keymap(&mut cfg.keymap, KEYMAP_ACTIONS, RESERVED_KEYS);
+    tuneux_commonx::recent::prune_recent(&mut cfg.recent_files);
+    tuneux_commonx::recent::prune_recent(&mut cfg.recent_folders);
     // 语法合法但运行时按键事件产生不了的描述（数字 / 符号 / shift+具名键）
     // 一并剔除，避免映射保存后静默失效。
     cfg.keymap
@@ -121,6 +161,15 @@ fn load_config_from(path: &Path, locked: &AtomicBool) -> (Config, LoadStatus) {
     cfg.browser_ratio = tuneux_commonx::sanitize_f32(cfg.browser_ratio, 0.3);
     if cfg.lang.trim().is_empty() {
         cfg.lang = "zh".to_string();
+    }
+    if !matches!(
+        cfg.vu_face.as_str(),
+        "auto" | "warm" | "precision" | "amber"
+    ) {
+        cfg.vu_face = "auto".to_string();
+    }
+    if !matches!(cfg.meter_reference_db, -18 | -20) {
+        cfg.meter_reference_db = -18;
     }
     (cfg, status)
 }
@@ -339,12 +388,35 @@ metadata.track_label = "曲目"
 repeat.off = "顺序"
 repeat.single = "单曲"
 repeat.list = "循环"
+order.sequential = "顺序播放"
+order.repeat_one = "单曲循环"
+order.repeat_all = "列表循环"
+order.shuffle_tracks = "随机曲目"
+order.shuffle_albums = "随机专辑"
+order.true_random = "真随机"
+order.shuffle_artist = "同一艺人随机曲目"
+order.shuffle_genre = "同一种风格随机曲目"
+msg.scope_metadata_pending = "标签仍在加载，请稍后重试"
+msg.scope_missing_artist = "当前曲目缺少艺人标签"
+msg.scope_missing_genre = "当前曲目缺少风格标签"
+msg.scope_no_artist_matches = "没有其它同艺人曲目"
+msg.scope_no_genre_matches = "没有其它同风格曲目"
+msg.scope_artist_enabled = "已启用同一艺人随机曲目"
+msg.scope_genre_enabled = "已启用同一种风格随机曲目"
 msg.empty = "（未播放）"
 msg.scan_dir = "正在扫描目录"
 popup.properties = "属性"
 prop.codec = "编码"
+prop.channels = "声道"
 prop.duration = "时长"
 prop.path = "路径"
+prop.album_artist = "专辑艺术家"
+prop.date = "日期"
+prop.disc = "碟号"
+prop.track = "曲号"
+prop.composer = "作曲"
+prop.conductor = "指挥"
+prop.performer = "演奏者"
 prop.title = "标题"
 prop.artist = "表演者"
 prop.album = "专辑"
@@ -353,6 +425,8 @@ msg.cue_skipped = "已跳过数据轨"
 msg.already_added = "已在播放列表中"
 msg.consecutive_fail = "连续 10 首无法播放，已停止自动切换"
 msg.m3u_skipped = "已跳过 {} 条非 UTF-8 路径"
+msg.clear_confirm = "再按一次 x 确认清空播放列表"
+msg.delete_playlist_confirm = "5 秒内再次执行「删除当前播放列表」确认删除"
 msg.config_corrupt = "配置文件损坏：已备份为 {}，本次会话不会自动保存"
 msg.config_corrupt_nobackup = "配置文件损坏且自动备份失败：请立即手工复制保存原文件；本次会话不会自动保存"
 msg.state_corrupt = "播放列表文件损坏：已备份为 {}，本次会话不会自动保存"
@@ -377,7 +451,17 @@ browser.up = "返回上一级"
 about.version = "版本"
 about.license = "开源许可：木兰宽松许可证，第 2 版（MulanPSL-2.0）"
 about.engine = "音频引擎：tuneux-corex"
-about.desc = "tuneux GUI 版：终端原生配色 + 原生窗口交互"
+about.desc = "纯离线原生窗口音乐播放器"
+about.formats = "支持 MP3 · FLAC · WAV · OGG · OPUS · WV · M4A · AAC · ALAC · DSF/DFF · 经随包 FFmpeg 支持更多格式（APE · WMA · TAK · 视频音轨）"
+about.offline = "纯离线 · 不收集任何数据"
+about.deps = "基于以下开源项目构建："
+about.dep_audio = "音频 cpal · symphonia · opus-decoder · rubato · rustfft · ringbuf"
+about.dep_gui = "界面 egui · eframe · image"
+about.dep_common = "通用 serde · toml · dirs · encoding_rs · crossbeam-channel"
+about.dep_plugin = "插件 wasmi · ed25519-dalek"
+about.dep_platform = "平台 zbus（Linux）· rdev（Windows）"
+about.copyright = "© 不羁的青春（FreeYouth）"
+about.close = "按任意键关闭"
 menu.bookmark = "书签"
 menu.bm_add = "添加当前位置"
 menu.bm_list = "列表…"
@@ -393,6 +477,49 @@ msg.bm_not_found = "书签或对应分轨未找到"
 msg.no_current = "没有当前曲目"
 common.close = "关闭"
 common.ok = "好"
+common.cancel = "取消"
+menu.add_files = "添加文件…"
+menu.add_folder = "添加文件夹…"
+menu.open_files = "打开文件（替换列表并播放）…"
+menu.open_folder = "打开文件夹（替换列表并播放）…"
+menu.recent = "最近使用"
+menu.recent_files = "最近使用的文件…"
+menu.recent_folders = "最近使用的文件夹…"
+menu.recent_playlists = "最近播放列表…"
+menu.new_playlist = "新建播放列表"
+menu.rename_playlist = "重命名当前播放列表…"
+menu.duplicate_playlist = "复制当前播放列表"
+menu.delete_playlist = "删除当前播放列表"
+menu.rescan_playlist = "重新扫描来源文件夹"
+menu.remove_missing = "检查并移除失效路径"
+recent.empty = "暂无最近记录"
+playlist.current = "当前播放列表"
+playlist.default_name = "播放列表 {}"
+playlist.name = "播放列表名称"
+playlist.created = "已新建播放列表"
+playlist.switched = "已切换播放列表"
+playlist.renamed = "已重命名播放列表"
+playlist.duplicated = "已复制播放列表"
+playlist.deleted = "已删除播放列表"
+playlist.last_list = "至少保留一个播放列表"
+playlist.duplicate_name = "播放列表名称已存在，未重命名"
+playlist.no_sources = "当前列表没有可重新扫描的来源文件夹"
+playlist.rescan_started = "开始重新扫描来源文件夹"
+playlist.no_missing = "没有发现失效路径"
+playlist.missing_removed = "已移除失效路径"
+picker.path = "输入目录路径"
+picker.go = "转到"
+picker.dir = "目录"
+picker.selected_count = "已选文件"
+picker.select_all = "全选当前目录文件"
+picker.clear_selection = "清空选择"
+picker.add_this_folder = "添加此文件夹"
+picker.select_first = "请先选择文件"
+picker.files_hint = "单击文件多选，双击目录进入；方向键移动，空格选择，Enter 确认，Esc 取消"
+picker.folder_hint = "双击目录进入；Enter 添加当前文件夹，Esc 取消"
+picker.skipped = "跳过不可播放"
+msg.not_audio = "没有可添加的音频文件"
+msg.picker_files_submitted = "正在添加文件"
 fbar.hint = "空格 播放/暂停 · ↑↓ 选择 · Enter 打开/播放 · Del 移除 · b 浏览器 · c 封面 · l 歌词 · v 频谱 · / 搜索 · : 命令 · Ctrl+Q 退出"
 menu.media_keys = "系统媒体键"
 menu.command = "命令模式…"
@@ -442,14 +569,26 @@ comp.release = "释放"
 comp.makeup = "补偿"
 comp.enabled = "启用"
 group.unknown_album = "未知专辑"
+group.unknown_artist = "未知艺人"
+group.various = "群星"
 group.track_count = "{}首"
+group.list_summary = "共 {} 首 · {}"
+group.list_summary_filtered = "匹配 {} / 共 {} 首 · {}"
 panel.spectrum = "频谱"
+panel.vu = "VU 表"
+panel.meter = "测量"
+vu.face = "表盘"
+vu.face_auto = "自动"
+vu.face_warm = "暖黄"
+vu.face_precision = "瓷白"
+vu.face_amber = "琥珀"
 panel.bands = "频段"
 panel.level = "电平"
 spectrum.high = "高"
 spectrum.mid = "中"
 spectrum.low = "低"
 panel.cover = "封面"
+panel.cover_browser = "封面浏览"
 panel.lyrics = "歌词"
 empty.cover = "（无封面）"
 empty.lyrics = "（无歌词）"
@@ -460,6 +599,9 @@ menu.view_spectrum = "频谱"
 view.spectrum_hidden = "关"
 view.spectrum_half = "半屏"
 view.spectrum_full = "全屏"
+view.spectrum_vu = "VU"
+view.spectrum_meter = "测量"
+view.spectrum_exit_full = "退出全屏"
         "#,
     )
 }
@@ -467,6 +609,16 @@ view.spectrum_full = "全屏"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 属性弹窗请求的每个语言表键都必须在中文表里——缺键时界面会原样显示键名
+    ///（此前中文表缺 `prop.channels`，技术信息行显示成「prop.channels: 2」）。
+    #[test]
+    fn property_row_keys_exist_in_zh_table() {
+        let i18n = tuneux_commonx::build_i18n("zh", zh_table());
+        for key in tuneux_mediax::metadata::PROPERTY_ROW_KEYS {
+            assert_ne!(i18n.t(key), *key, "中文表缺键 {key}");
+        }
+    }
 
     #[test]
     fn default_config_is_terminal_native() {
@@ -486,6 +638,9 @@ mod tests {
             shuffle_mode: "tracks".to_string(),
             lang: "en".to_string(),
             browser_ratio: 0.45,
+            recent_files: vec![PathBuf::from("/recent/a.flac")],
+            recent_folders: vec![PathBuf::from("/recent")],
+            recent_playlist_names: vec!["最近列表".to_string()],
             ..Config::default()
         };
         save_to(&tmp, &cfg).expect("保存应成功");
@@ -494,6 +649,9 @@ mod tests {
         assert_eq!(loaded.lang, "en");
         assert!((loaded.browser_ratio - 0.45).abs() < 1e-6);
         assert_eq!(loaded.repeat, RepeatMode::List);
+        assert_eq!(loaded.recent_files, cfg.recent_files);
+        assert_eq!(loaded.recent_folders, cfg.recent_folders);
+        assert_eq!(loaded.recent_playlist_names, cfg.recent_playlist_names);
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -517,6 +675,33 @@ mod tests {
             "合法映射应保留"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fixed_shortcuts_are_reserved_and_common_action_names_are_supported() {
+        let mut keymap = HashMap::from([
+            ("toggle_play".to_string(), "ctrl+c".to_string()),
+            ("next".to_string(), "ctrl+s".to_string()),
+            ("prev".to_string(), "ctrl+o".to_string()),
+            ("cycle_visual".to_string(), "shift+v".to_string()),
+            ("cycle_cover".to_string(), "shift+c".to_string()),
+            ("cycle_spectrum".to_string(), "v".to_string()),
+            ("toggle_cover".to_string(), "c".to_string()),
+        ]);
+        validate_keymap(&mut keymap, KEYMAP_ACTIONS, RESERVED_KEYS);
+        assert!(!keymap.contains_key("toggle_play"), "ctrl+c 必须保留给退出");
+        assert!(!keymap.contains_key("next"), "ctrl+s 必须保留给保存");
+        assert!(!keymap.contains_key("prev"), "ctrl+o 必须保留给载入");
+        assert_eq!(
+            keymap.get("cycle_visual").map(String::as_str),
+            Some("shift+v")
+        );
+        assert_eq!(
+            keymap.get("cycle_cover").map(String::as_str),
+            Some("shift+c")
+        );
+        assert_eq!(keymap.get("cycle_spectrum").map(String::as_str), Some("v"));
+        assert_eq!(keymap.get("toggle_cover").map(String::as_str), Some("c"));
     }
 
     #[test]

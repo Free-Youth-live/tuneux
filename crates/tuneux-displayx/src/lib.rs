@@ -16,8 +16,39 @@ pub use terminal::{env_truecolor, truecolor_from_signals};
 // —— Unicode 显示宽度列布局辅助（TUI 列对齐用）——
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// 按显示宽度截断到 max_w（CJK 全角字符按 2 计）。超出部分直接丢弃；
-/// 如需尾部省略号请先用 [`truncate_to_width`]。pub 供双 TUI 共用。
+// —— 离屏渲染断言辅助（双 TUI 的测试共用）——
+
+/// 把整块缓冲区拼成一行文本并去掉所有空白，供离屏渲染断言用。
+///
+/// 汉字占两格、第二格为空，逐格拼接会得到「日 期 : …」；去掉空白后断言里
+/// 直接写「日期:2001-05-03」即可，不必关心占位格。双 TUI 的弹窗测试共用，
+/// 免得各写一份。
+pub fn compact_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+    buffer
+        .content()
+        .iter()
+        .flat_map(|cell| cell.symbol().chars())
+        .filter(|ch| !ch.is_whitespace())
+        .collect()
+}
+
+/// 在 `width × height` 的测试后端上执行一次绘制，返回去掉空白的整屏文本。
+///
+/// 双 TUI 的离屏渲染断言共用（免得各写一套测试终端的创建与取字）。
+/// 后端创建或绘制失败返回 `None`，由测试侧 `expect`。
+pub fn render_compact_text(
+    width: u16,
+    height: u16,
+    draw: impl FnOnce(&mut ratatui::Frame),
+) -> Option<String> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).ok()?;
+    terminal.draw(draw).ok()?;
+    Some(compact_buffer_text(terminal.backend().buffer()))
+}
+
+/// 按显示宽度截断到 max_w（CJK 全角字符按 2 计）；超出部分直接丢弃，
+/// 不附加省略号。pub 供双 TUI 共用。
 pub fn truncate_to_width(s: &str, max_w: usize) -> String {
     let mut out = String::new();
     let mut w = 0;
@@ -130,18 +161,36 @@ pub fn merge_spectrum_channels<const N: usize>(left: &[f32; N], right: &[f32; N]
     std::array::from_fn(|i| ((left[i] + right[i]) / 2.0).clamp(0.0, 1.0))
 }
 
+/// 将时间戳转换为 100ms 字符时间槽；与鼠标、键盘或动画触发的重绘次数无关。
+pub fn spectrum_time_tick(time: f64) -> u64 {
+    if !time.is_finite() || time <= 0.0 {
+        0
+    } else {
+        (time * 10.0).floor() as u64
+    }
+}
+
+/// 读取当前系统时间并生成字符时间槽；系统时间不可用时返回 0。
+pub fn spectrum_time_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| spectrum_time_tick(elapsed.as_secs_f64()))
+        .unwrap_or(0)
+}
+
 /// 在指定区域绘制单声道频谱，区域最后一行作为基线。
 ///
 /// 输入频段与峰值按显示列做最大值池化，窄屏不会丢掉区间内峰值。
 /// 非实心柱每格从字符池随机取字符，峰值帽只占一行；实心柱以两格背景色
 /// 填充加一格缝隙绘制，峰值帽与柱顶之间纵向连续。
+/// `time_tick` 由 [`spectrum_time_tick`] 生成，同一时间槽内重复绘制得到相同字符。
 /// 两组输入长度不同时只绘制共同前缀；空输入、零尺寸与空字符池均安全返回。
 pub fn draw_spectrum(
     frame: &mut ratatui::Frame,
     area: Rect,
     spectrum: &[f32],
     peaks: &[f32],
-    frame_tick: u64,
+    time_tick: u64,
     style: SpectrumStyle,
 ) {
     const FALLBACK_POOL: &[&str] = &["·"];
@@ -179,7 +228,7 @@ pub fn draw_spectrum(
     } else {
         "─"
     };
-    let mut rng = frame_tick;
+    let mut rng = time_tick;
     let mut lines: Vec<Line> = Vec::with_capacity(h);
     for row in 0..h {
         let mut spans: Vec<Span> = Vec::with_capacity(total_cols + 1);
@@ -381,6 +430,15 @@ mod tests {
             merge_spectrum_channels(&[0.2, 1.2, -0.4], &[0.6, 1.2, -0.2]),
             [0.4, 1.0, 0.0]
         );
+    }
+
+    #[test]
+    fn character_time_slot_is_independent_of_repaint_count() {
+        assert_eq!(spectrum_time_tick(0.01), spectrum_time_tick(0.09));
+        assert_eq!(spectrum_time_tick(0.01), 0);
+        assert_eq!(spectrum_time_tick(0.11), 1);
+        assert_eq!(spectrum_time_tick(-1.0), 0);
+        assert_eq!(spectrum_time_tick(f64::NAN), 0);
     }
 
     #[test]

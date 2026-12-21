@@ -208,7 +208,11 @@ msg.bm_deleted = \"已删书签：{}\"\n\
 msg.no_visual_pick = \"无可视化插件（plugins/ 下放「可视化-*」插件并重启）\"\n\
 empty.playlist = \"（空）按 b 打开浏览器，a 加入列表\"\n\
 group.unknown_album = \"未知专辑\"\n\
+group.unknown_artist = \"未知艺人\"\n\
+group.various = \"群星\"\n\
 group.track_count = \"{}首\"\n\
+group.list_summary = \"共 {} 首 · {}\"\n\
+group.list_summary_filtered = \"匹配 {} / 共 {} 首 · {}\"\n\
 spectrum.low = \"低\"\n\
 spectrum.mid = \"中\"\n\
 spectrum.high = \"高\"\n\
@@ -227,6 +231,7 @@ about.brand = \"tuneux-fx · FreeYouth\"\n\
 about.tagline = \"插件化命令行音乐播放器\"\n\
 about.plugins_cat = \"插件\"\n\
 about.formats = \"支持 MP3 · FLAC · WAV · OGG · OPUS · WV · M4A · AAC · ALAC · DSF/DFF · 经随包 FFmpeg 支持更多格式（APE · WMA · TAK · 视频音轨）\"\n\
+about.offline = \"纯离线 · 不收集任何数据\"\n\
 about.keys1 = \"空格 播放/暂停 · n/p 下一曲/上一曲 · ←→ ±5秒 · +/- 音量\"\n\
 about.keys2 = \"b 浏览器 · c 封面 · l 歌词 · v 频谱 · g 分组 · a 加入\"\n\
 about.keys3 = \"1-8 菜单 · : 命令 · m 介质 · e 均衡器 · f 滤波器 · ? 关于 · q 退出\"\n\
@@ -244,6 +249,13 @@ prop.codec = \"编码\"\n\
 prop.channels = \"声道\"\n\
 prop.duration = \"时长\"\n\
 prop.path = \"路径\"\n\
+prop.album_artist = \"专辑艺术家\"\n\
+prop.date = \"日期\"\n\
+prop.disc = \"碟号\"\n\
+prop.track = \"曲号\"\n\
+prop.composer = \"作曲\"\n\
+prop.conductor = \"指挥\"\n\
+prop.performer = \"演奏者\"\n\
 search.esc_exit_search = \"（无匹配）Esc 退出搜索\"\n\
 menu.lang_select = \"语言…\"\n\
 menu.skin_select = \"皮肤配色…\"\n\
@@ -256,12 +268,51 @@ empty.lyrics = \"（无歌词）\n放置同名 .lrc 或在标签内嵌歌词（U
 empty.playlist_short = \"（播放列表为空）\n按 c 隐藏\"\n\
 msg.bm_unknown_album = \"未知专辑\"\n\
 msg.clear_confirm = \"再按一次 x 确认清空播放列表\"\n\
+msg.delete_playlist_confirm = \"5 秒内再次执行「删除当前播放列表」确认删除\"\n\
 msg.cleared = \"播放列表已清空\"\n\
 msg.cue_fail = \"cue 解析失败或 FILE 引用的音频文件不存在\"\n\
 msg.empty = \"（未播放）\"\n\
 msg.scan_dir = \"正在扫描目录\"\n\
 msg.added = \"已加入 {} 首\"\n\
 msg.not_audio = \"非音频文件，未加入播放列表\"\n\
+msg.picker_files_submitted = \"正在添加文件\"\n\
+menu.add_files = \"添加文件…\"\n\
+menu.add_folder = \"添加文件夹…\"\n\
+menu.open_files = \"打开文件（替换列表并播放）…\"\n\
+menu.open_folder = \"打开文件夹（替换列表并播放）…\"\n\
+menu.recent = \"最近使用\"\n\
+menu.recent_files = \"最近使用的文件…\"\n\
+menu.recent_folders = \"最近使用的文件夹…\"\n\
+menu.recent_playlists = \"最近播放列表…\"\n\
+menu.new_playlist = \"新建播放列表\"\n\
+menu.rename_playlist = \"重命名当前播放列表…\"\n\
+menu.duplicate_playlist = \"复制当前播放列表\"\n\
+menu.delete_playlist = \"删除当前播放列表\"\n\
+menu.rescan_playlist = \"重新扫描来源文件夹\"\n\
+menu.remove_missing = \"检查并移除失效路径\"\n\
+recent.hint = \"↑↓ 选择 · Enter 打开/切换 · Esc 取消\"\n\
+recent.empty = \"暂无最近记录\"\n\
+playlist.rename_hint = \"输入新名称 · Enter 确认 · Esc 取消\"\n\
+playlist.current = \"当前播放列表\"\n\
+playlist.default_name = \"播放列表 {}\"\n\
+playlist.name = \"播放列表名称\"\n\
+playlist.created = \"已新建播放列表\"\n\
+playlist.switched = \"已切换播放列表\"\n\
+playlist.renamed = \"已重命名播放列表\"\n\
+playlist.duplicated = \"已复制播放列表\"\n\
+playlist.deleted = \"已删除播放列表\"\n\
+playlist.last_list = \"至少保留一个播放列表\"\n\
+playlist.duplicate_name = \"播放列表名称已存在，未重命名\"\n\
+playlist.no_sources = \"当前列表没有可重新扫描的来源文件夹\"\n\
+playlist.rescan_started = \"开始重新扫描来源文件夹\"\n\
+playlist.no_missing = \"没有发现失效路径\"\n\
+playlist.missing_removed = \"已移除失效路径\"\n\
+picker.edit_path = \"编辑路径\"\n\
+picker.selected_count = \"已选文件\"\n\
+picker.add_this_folder = \"添加当前文件夹\"\n\
+picker.files_hint = \"p 编辑路径 · Backspace 上级 · Ctrl+A 全选 · Space 多选 · Enter 进入/确认 · Esc 取消\"\n\
+picker.folder_hint = \"p 编辑路径 · Backspace 上级 · Enter 进入目录/添加当前文件夹 · Esc 取消\"\n\
+picker.skipped = \"跳过不可播放\"\n\
 msg.skipped_data = \"已跳过 {} 条数据轨（不可播放）\"\n\
 msg.thread_fail = \"线程启动失败\"\n\
 search.esc_exit = \"Esc 退出\"\n\
@@ -480,6 +531,18 @@ pub struct Config {
     #[serde(default)]
     pub last_dir: Option<PathBuf>,
 
+    /// 最近添加或打开的文件，最多 10 条。
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
+
+    /// 最近添加或打开的文件夹，最多 10 条。
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
+
+    /// 最近使用的内部播放列表名，最多 10 条。
+    #[serde(default)]
+    pub recent_playlist_names: Vec<String>,
+
     /// 加入播放列表时是否自动去重（默认开启）。
     ///
     /// 开启后，`add` / `add_many` 会跳过已存在的条目。
@@ -570,6 +633,9 @@ impl Default for Config {
             playback_medium: "none".to_string(),
             browser_ratio: default_browser_ratio(),
             last_dir: None,
+            recent_files: Vec::new(),
+            recent_folders: Vec::new(),
+            recent_playlist_names: Vec::new(),
             dedup_on_add: default_dedup_on_add(),
             keymap: HashMap::new(),
             media_keys_enabled: default_media_keys_enabled(),
@@ -579,18 +645,14 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 获取上次浏览目录；若为首次启动（None），回退到系统音乐目录或主目录。
+    /// 获取上次浏览目录；若为首次启动（None），回退到系统音乐目录。
     ///
+    /// 音乐目录的定位与回退见 `tuneux_commonx::default_music_dir`（三款产品同一口径）。
     /// 返回值保证非空（最坏回退到当前目录 "."），调用方无需再判空。
     pub fn effective_last_dir(&self) -> PathBuf {
-        if let Some(d) = &self.last_dir {
-            return d.clone();
-        }
-        // 优先用系统"音乐"目录（Windows/Mac/Linux 均有标准位置），
-        // 其次用户主目录，最后当前目录兜底。
-        dirs::audio_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
+        self.last_dir
+            .clone()
+            .unwrap_or_else(tuneux_commonx::default_music_dir)
     }
 }
 
@@ -600,6 +662,11 @@ impl Config {
 /// 播放进度（断点续播），体积可能较大且频繁变化。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlaylistState {
+    /// 多播放列表及当前活动下标；旧单列表字段仍保留用于兼容迁移。
+    #[serde(default)]
+    pub lists: Vec<tuneux_mediax::SavedList>,
+    #[serde(default)]
+    pub active: usize,
     /// 上次退出时正在播放的歌曲路径（下次启动自动选中）。
     #[serde(default)]
     pub current: Option<PathBuf>,
@@ -628,6 +695,16 @@ pub struct PlaylistState {
 }
 
 impl PlaylistState {
+    /// 复制列表（口径与实现统一在 mediax，见 `tuneux_mediax::duplicate_list`）。
+    pub fn duplicate_list(&mut self, index: usize) -> Option<usize> {
+        tuneux_mediax::duplicate_list(&mut self.lists, &mut self.active, index)
+    }
+
+    /// 删除列表（至少保留一个；口径与实现统一在 mediax）。
+    pub fn remove_list(&mut self, index: usize) -> bool {
+        tuneux_mediax::remove_list(&mut self.lists, &mut self.active, index)
+    }
+
     /// 记录某曲目的播放位置（秒）。重复保存同一曲目会覆盖旧值。
     pub fn save_position(&mut self, path: &Path, secs: f64) {
         // 0 附近的位置不值得记录（刚开播/几乎从头）——避免噪声占满 map
@@ -716,7 +793,7 @@ const KEYMAP_ACTIONS: &[&str] = &[
 /// 保留键（规范化后的键描述）：不可作为自定义映射的目标。
 /// 退出路径是安全底线——q / Ctrl+C 被映射走后，用户配置失误将无法退出
 /// 程序（手册「q / Ctrl+C 不可重映射」的承诺由本清单兑现）。
-const RESERVED_KEYS: &[&str] = &["q", "ctrl+c"];
+const RESERVED_KEYS: &[&str] = &["q", "ctrl+c", "ctrl+s", "ctrl+o"];
 
 /// 前代同名产品（tuneux）同名文件的候选路径：exe 同目录 → 系统配置目录。
 /// 仅供首次启动继承使用（本产品自身配置文件不存在时）。
@@ -756,6 +833,10 @@ fn load_first_existing<T: serde::de::DeserializeOwned>(candidates: &[PathBuf]) -
 /// 文件损坏（存在但解析失败）时：先备份原文件为 `.corrupt.bak`，再锁死
 /// 本会话的保存入口——默认值只在内存兜底运行，绝不落盘覆写用户原文件。
 pub fn load() -> Config {
+    // 测试构建默认不读盘（测试隔离，见 commonx::persistence）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return Config::default();
+    }
     let path = config_path();
     let mut cfg = if path.exists() {
         match load_from(&path) {
@@ -786,6 +867,8 @@ pub fn load() -> Config {
     };
     // 校验并清理自定义快捷键（剔除非法动作，避免静默失效）
     validate_keymap(&mut cfg.keymap, KEYMAP_ACTIONS, RESERVED_KEYS);
+    tuneux_commonx::recent::prune_recent(&mut cfg.recent_files);
+    tuneux_commonx::recent::prune_recent(&mut cfg.recent_folders);
     // 浮点字段净化：手写成 nan/inf 时 clamp 失效（NaN 比较全 false），
     // 会导致 0 宽度浏览器不可见 / 音量归零等，回退默认值。
     cfg.browser_ratio = sanitize_f32(cfg.browser_ratio, default_browser_ratio());
@@ -825,6 +908,10 @@ fn load_from(path: &Path) -> ConfigResult<Config> {
 /// 程序退出流程；且运行期定期保存时 eprintln 会弄脏 raw-mode 屏幕。
 /// 损坏停写锁置位时（加载发现原文件损坏）整体跳过，见 [`load`]。
 pub fn save(cfg: &Config) {
+    // 测试构建默认不写盘（测试隔离，见 commonx::persistence）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return;
+    }
     let _ = save_to_if_unlocked(&config_path(), cfg, &CONFIG_SAVE_LOCKED);
 }
 
@@ -854,6 +941,10 @@ fn save_to(path: &Path, cfg: &Config) -> ConfigResult<()> {
 /// 播放状态写回。注意本函数在 TUI raw 模式下被调用（App::new），损坏
 /// 提示由调用方走 UI 通道，此处不 eprintln（会弄脏备用屏）。
 pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
+    // 测试构建默认不读盘：各测试并行构造 App，读到的会是别的测试刚存下的状态。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return (PlaylistState::default(), LoadStatus::Missing);
+    }
     let path = playlist_state_path();
     if path.exists() {
         let parsed = std::fs::read_to_string(&path)
@@ -876,6 +967,10 @@ pub fn load_playlist_state_with_status() -> (PlaylistState, LoadStatus) {
 /// 保存播放状态到独立文件 `tuneux-fx-playlist.toml`，返回因非 UTF-8 路径跳过的条数。
 /// 单个无法文本化的路径不再导致整份列表、断点、书签与响度记录全部保存失败。
 pub fn save_playlist_state(state: &PlaylistState) -> ConfigResult<usize> {
+    // 测试构建默认不写盘（否则会把状态文件留在测试二进制旁边并污染并行测试）。
+    if !tuneux_commonx::persistence::enabled(cfg!(test)) {
+        return Ok(0);
+    }
     save_playlist_state_to_if_unlocked(&playlist_state_path(), state, &PLAYLIST_SAVE_LOCKED)
 }
 
@@ -897,7 +992,7 @@ fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<us
         std::fs::create_dir_all(parent)?;
     }
     let mut clean = state.clone();
-    let skipped = tuneux_mediax::retain_utf8_playlist_paths(
+    let mut skipped = tuneux_mediax::retain_utf8_playlist_paths(
         &mut clean.items,
         &mut clean.current,
         &mut clean.current_cue,
@@ -905,6 +1000,16 @@ fn save_playlist_state_to(path: &Path, state: &PlaylistState) -> ConfigResult<us
         &mut clean.replay_gain,
         Some(&mut clean.bookmarks),
     );
+    for list in &mut clean.lists {
+        skipped += tuneux_mediax::retain_utf8_playlist_paths(
+            &mut list.items,
+            &mut list.current,
+            &mut list.current_cue,
+            &mut clean.positions,
+            &mut clean.replay_gain,
+            None,
+        );
+    }
     atomic_write(path, &toml::to_string_pretty(&clean)?)?;
     Ok(skipped)
 }
@@ -990,6 +1095,9 @@ mod tests {
             playback_medium: "tape".to_string(),
             browser_ratio: 0.55,
             last_dir: Some(PathBuf::from("/tmp/music")),
+            recent_files: vec![PathBuf::from("/recent/a.flac")],
+            recent_folders: vec![PathBuf::from("/recent")],
+            recent_playlist_names: vec!["最近列表".to_string()],
             dedup_on_add: false,
             keymap: HashMap::from([
                 ("toggle_play".to_string(), "space".to_string()),
@@ -1006,6 +1114,9 @@ mod tests {
         assert!(loaded.shuffle, "随机应一致");
         assert!((loaded.browser_ratio - 0.55).abs() < 1e-6, "比例应一致");
         assert_eq!(loaded.last_dir, Some(PathBuf::from("/tmp/music")));
+        assert_eq!(loaded.recent_files, original.recent_files);
+        assert_eq!(loaded.recent_folders, original.recent_folders);
+        assert_eq!(loaded.recent_playlist_names, original.recent_playlist_names);
         assert!(!loaded.dedup_on_add, "去重开关应一致");
         assert_eq!(
             loaded.keymap.get("toggle_play").map(String::as_str),
@@ -1044,6 +1155,8 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         let original = PlaylistState {
+            lists: Vec::new(),
+            active: 0,
             current: Some(PathBuf::from("/tmp/music/a.mp3")),
             current_cue: None,
             items: vec![PlaylistItem {
@@ -1431,6 +1544,8 @@ mod tests {
         let mut map = HashMap::from([
             ("toggle_play".to_string(), "q".to_string()), // 保留：q
             ("next".to_string(), "Ctrl+C".to_string()),   // 保留：ctrl+c（大小写变体）
+            ("cycle_repeat".to_string(), "ctrl+s".to_string()), // 保留：保存 M3U
+            ("toggle_shuffle".to_string(), "ctrl+o".to_string()), // 保留：载入 M3U
             ("prev".to_string(), "shift+q".to_string()),  // 合法：shift+q 非保留键
             ("volume_up".to_string(), "f5".to_string()),  // 非法：F 键不可自定义
             ("volume_down".to_string(), "bogus key".to_string()), // 非法：无法解析
@@ -1441,6 +1556,8 @@ mod tests {
             !map.contains_key("next"),
             "ctrl+c 映射应被拒绝（大小写不敏感）"
         );
+        assert!(!map.contains_key("cycle_repeat"), "ctrl+s 映射应被拒绝");
+        assert!(!map.contains_key("toggle_shuffle"), "ctrl+o 映射应被拒绝");
         assert!(!map.contains_key("volume_up"), "F 键描述应被解析层拒绝");
         assert!(!map.contains_key("volume_down"), "无法解析的描述应被拒绝");
         assert_eq!(

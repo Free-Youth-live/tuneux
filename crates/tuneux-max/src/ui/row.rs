@@ -182,6 +182,30 @@ pub fn truncate_to_px(
 /// 与 [`selectable_row`] 不同：组头不参与选中反白，文本样式由调用方给定
 /// （粗体专辑名 + 折叠箭头 + 曲数），点击响应交调用方处理折叠。
 pub fn header_row(ui: &mut egui::Ui, size: egui::Vec2, text: egui::RichText) -> egui::Response {
+    header_row_inner(ui, size, text).0
+}
+
+#[cfg(test)]
+/// [`header_row`] 的测试探针：回报 (Label 左缘, Label 宽)，单位像素。
+///
+/// 回报的是 Label **自己汇报的 rect**，不是「我们打算放它的位置」——
+/// 否则断言只是自证。仅测试构建编译。
+#[cfg(test)]
+fn header_row_probe(ui: &mut egui::Ui, size: egui::Vec2, text: egui::RichText) -> (f32, f32) {
+    let r = header_row_inner(ui, size, text).1;
+    (r.left(), r.width())
+}
+
+/// 组头行本体：返回 (交互响应, 文字左缘 x)。
+///
+/// 文字**靠左**绘制——与 tuneux / fx 的组头一致（三产品统一口径）。
+/// 不用 `ui.put(rect, Label)`：`put` 让控件在给定 rect 内按布局居中，
+/// 整行宽的 rect 会把文字推到行中间。
+fn header_row_inner(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    text: egui::RichText,
+) -> (egui::Response, egui::Rect) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     // 悬停淡底先于文本绘制，避免遮盖粗体字。
     let hovered = ui
@@ -193,12 +217,74 @@ pub fn header_row(ui: &mut egui::Ui, size: egui::Vec2, text: egui::RichText) -> 
         ui.painter_at(rect)
             .rect_filled(rect, 2.0, palette.fg.gamma_multiply(0.08));
     }
-    ui.put(rect, egui::Label::new(text).sense(egui::Sense::click()))
+    // 文字靠左：让 Label 落在「从行左缘起、只有文字自然宽」的子 Ui 里。
+    // 不用 `ui.put(整行 rect, Label)`——`put` 让控件在给定 rect 内按布局
+    // 居中，整行宽会把文字推到行中间（与本组头靠左的口径不符）。
+    // 子 Ui 宽度给 0、不限上界，Label 取其自然宽度并左对齐。
+    let text_rect = egui::Rect::from_min_size(rect.min, egui::vec2(0.0, rect.height()));
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let label_resp = text_ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+    let label_rect = label_resp.rect;
+    // 交互区仍是整行（点行内任意处都能折叠），文字只占左起一段。
+    let response = ui.interact(rect, ui.id().with("header_row"), egui::Sense::click());
+    (response, label_rect)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 组头文字必须靠左。
+    ///
+    /// 回归真实缺陷：`ui.put(整行 rect, Label)` 让 Label 在 rect 内**居中**，
+    /// 组头浮在行中间（站长实测：max 的组头并不靠左，与 tuneux / fx 不一致）。
+    ///
+    /// 判定依据是 **Label 自己汇报的 rect**（不是「我们打算放它的位置」，
+    /// 否则断言只是自证）。
+    #[test]
+    fn header_row_text_starts_at_left_edge() {
+        let ctx = egui::Context::default();
+        let row_w = 500.0f32;
+        let mut landing: Option<(f32, f32)> = None; // (Label 左缘, Label 宽)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 80.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row_left = ui.max_rect().left();
+                    let (label_left, label_w) = header_row_probe(
+                        ui,
+                        egui::vec2(row_w, 22.0),
+                        egui::RichText::new("ALBUM HEADER")
+                            .monospace()
+                            .size(14.0)
+                            .strong(),
+                    );
+                    landing = Some((label_left - row_left, label_w));
+                });
+            },
+        );
+        let (offset, label_w) = landing.expect("应完成布局");
+        // 靠左：Label 左缘紧贴行左缘（只差 Ui 内边距，数像素）。
+        assert!(
+            (0.0..=8.0).contains(&offset),
+            "组头文字应靠左，实际距行左缘 {offset}px"
+        );
+        // Label 只占文字自然宽，而不是整行宽——占整行宽时文字会被行内居中。
+        assert!(
+            label_w < row_w / 2.0,
+            "Label 应只占文字自然宽，实际宽 {label_w}px（行宽 {row_w}）"
+        );
+    }
 
     #[test]
     fn stable_ids_are_caller_owned() {

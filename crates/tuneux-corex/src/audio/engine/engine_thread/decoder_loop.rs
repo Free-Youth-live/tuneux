@@ -100,6 +100,37 @@ pub(super) fn try_load_source(
     device_sample_rate: u32,
     device_channels: usize,
 ) -> bool {
+    let started_at = std::time::Instant::now();
+    state.diagnostic_log("decoder_load_begin", source.hint());
+    let loaded = try_load_source_inner(
+        source,
+        current,
+        resampler,
+        state,
+        failed_tx,
+        device_sample_rate,
+        device_channels,
+    );
+    state.diagnostic_log(
+        "decoder_load_done",
+        &format!(
+            "source={} loaded={loaded} elapsed_ms={}",
+            source.hint(),
+            started_at.elapsed().as_millis()
+        ),
+    );
+    loaded
+}
+
+fn try_load_source_inner(
+    source: &crate::audio::MediaSource,
+    current: &mut Option<Box<dyn DecoderBackend>>,
+    resampler: &mut Option<Resample>,
+    state: &Arc<SharedState>,
+    failed_tx: &Sender<()>,
+    device_sample_rate: u32,
+    device_channels: usize,
+) -> bool {
     match crate::audio::open_backend_source(source) {
         Ok(dec) => {
             // 取当前流的实际采样率（SharedState.stream_sample_rate）。
@@ -714,6 +745,7 @@ pub(super) fn decoder_loop(
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                state.diagnostic_log("flush_wait_done", &format!("acked={}", state.flush_acked()));
                 need_clear_wait = false;
             }
             if let Some(dec) = current.as_mut() {
@@ -724,6 +756,12 @@ pub(super) fn decoder_loop(
                 let mut hit_end = false;
                 match dec.decode_next() {
                     Ok(Some(samples)) => {
+                        if state.take_first_samples_pending() {
+                            state.diagnostic_log(
+                                "first_samples",
+                                &format!("sample_count={}", samples.len()),
+                            );
+                        }
                         // 通道适配：文件通道 ≠ 流通道时转换。
                         // 通道数从 decoder 参数实时读取，无需跨循环保持状态。
                         let file_channels = dec.params().channels.unwrap_or(cur_ch as u16) as usize;
@@ -764,7 +802,11 @@ pub(super) fn decoder_loop(
                         };
                         range_pushed_frames += (final_samples.len() / cur_ch.max(1)) as u64;
                         // 推入 ringbuf（满了阻塞等待）
-                        dropped_total += push_all(&mut producer, &final_samples, cur_ch);
+                        let dropped = push_all(&mut producer, &final_samples, cur_ch);
+                        if dropped > 0 {
+                            state.diagnostic_log("samples_dropped", &format!("samples={dropped}"));
+                        }
+                        dropped_total += dropped;
                         // ReplayGain：喂入流式分析器（重采样后的设备率样本）
                         if let Some(a) = analyzer.as_mut() {
                             a.feed(&final_samples);
@@ -918,6 +960,13 @@ pub(super) fn decoder_loop(
                                 None => -tail_secs,
                             };
                             state.reset_position(base);
+                            state.diagnostic_log(
+                                "track_switched",
+                                &format!(
+                                    "reason=gapless next={} tail_frames={tail_frames}",
+                                    next_path.display()
+                                ),
+                            );
                             let _ = track_switched_tx.send(());
                             // 当前曲目同步：无缝切换仅发生在解码线程，音频线程
                             // 必须据此更新热切换的 reload 目标。
@@ -950,6 +999,18 @@ pub(super) fn decoder_loop(
             let frames_played = state.frames_played();
             if frames_played >= effective_pushed {
                 draining = false;
+                let position = state.position(analyzer_rate(&state, device_sample_rate));
+                let duration = state.duration();
+                let early = match range_end {
+                    Some(end) => position + 1.0 < end,
+                    None => duration > 0.0 && position + 1.0 < duration,
+                };
+                state.diagnostic_log(
+                    "track_finish",
+                    &format!(
+                        "reason=decoder_eof early={early} position={position:.3} duration={duration:.3} pushed_frames={effective_pushed} consumed_frames={frames_played} dropped_samples={dropped_total}"
+                    ),
+                );
                 state.signal_playback_finished(); // 通知音频线程暂停
                 let _ = finished_tx.send(());
                 // ReplayGain：曲目分析完成，把整曲增益（目标 -14 LUFS）存共享状态，

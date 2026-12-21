@@ -9,5 +9,7 @@ object NativeInit {
         System.loadLibrary("tuneux_ffilayerx")
     }
 
+    fun ensureLoaded() = Unit
+
     external fun init(context: Context): Int
 }

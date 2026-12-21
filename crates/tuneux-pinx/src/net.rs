@@ -48,7 +48,7 @@ pub struct Intent {
 ///    杜绝「第三方插件冒充第一方身份」；
 /// 2. `max_bytes` / `timeout_ms` 是被限制方自行申报的限制——宿主用
 ///    自己的策略上限钳制取小，申报值只在更严格时生效；
-/// 3. `purpose` 以**签名的 manifest** 为准（v2 签名已覆盖 manifest），
+/// 3. `purpose` 以**签名的 manifest** 为准（v3 签名已覆盖 manifest），
 ///    不取每次请求的实时字段，防「用途说明与实际行为脱钩」。
 #[derive(Debug, Clone, Copy)]
 pub struct RequestContext<'a> {

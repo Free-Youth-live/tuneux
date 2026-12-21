@@ -8,6 +8,8 @@ enum AppPage: String, CaseIterable, Identifiable {
     case visual
     case browse
     case settings
+    /// 平板 / 大折叠横屏的同骨架布局；只在宽屏侧栏出现，不进 iPhone 的标签栏。
+    case player
 
     static let primaryPages: [AppPage] = [.library, .nowPlaying, .playlist, .visual, .settings]
 
@@ -21,6 +23,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .visual: "可视化"
         case .browse: "浏览"
         case .settings: "设置"
+        case .player: "播放器"
         }
     }
 
@@ -32,32 +35,9 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .visual: "chart.bar.fill"
         case .browse: "folder"
         case .settings: "gearshape"
+        case .player: "rectangle.split.2x1"
         }
     }
-}
-
-enum BrandStyle {
-    static let accent = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark ? .white : .black
-    })
-    static let onAccent = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark ? .black : .white
-    })
-    static let windowBackground = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.106, green: 0.106, blue: 0.106, alpha: 1)
-            : UIColor(red: 0.839, green: 0.839, blue: 0.839, alpha: 1)
-    })
-    static let contentBackground = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.165, green: 0.165, blue: 0.165, alpha: 1)
-            : UIColor(red: 0.949, green: 0.949, blue: 0.949, alpha: 1)
-    })
-    static let raisedBackground = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.22, green: 0.22, blue: 0.22, alpha: 1)
-            : .white
-    })
 }
 
 struct NowPlayingView: View {
@@ -74,18 +54,20 @@ struct NowPlayingView: View {
         viewWidth >= 700 || verticalSizeClass == .compact
     }
 
+    @Environment(\.brandPalette) private var palette
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 Group {
                     if wideLayout {
-                        HStack(alignment: .center, spacing: 36) {
+                        HStack(alignment: .center, spacing: 44) {
                             ArtworkView(image: model.coverImage)
-                                .frame(maxWidth: 360)
+                                .frame(maxWidth: 420)
                             playbackControls
-                                .frame(maxWidth: 480)
+                                .frame(maxWidth: 560)
                         }
-                        .frame(maxWidth: 900)
+                        .frame(maxWidth: 1080)
                     } else {
                         VStack(spacing: 24) {
                             ArtworkView(image: model.coverImage)
@@ -102,7 +84,7 @@ struct NowPlayingView: View {
             }
             .background {
                 ZStack {
-                    BrandStyle.windowBackground
+                    palette.windowBackground
                     GeometryReader { proxy in
                         Color.clear
                             .onAppear { viewWidth = proxy.size.width }
@@ -111,7 +93,7 @@ struct NowPlayingView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("正在播放")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -144,12 +126,12 @@ struct NowPlayingView: View {
                 if let artist = model.displayArtist {
                     Text(artist)
                         .font(.body)
-                        .foregroundStyle(BrandStyle.accent)
+                        .foregroundStyle(palette.accent)
                 }
                 if let album = model.albumName {
                     Text(album)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
             }
@@ -157,7 +139,7 @@ struct NowPlayingView: View {
             if !model.lyricText.isEmpty {
                 Text(model.lyricText)
                     .font(.headline)
-                    .foregroundStyle(BrandStyle.accent)
+                    .foregroundStyle(palette.accent)
                     .multilineTextAlignment(.center)
                     .padding(.vertical, 4)
             }
@@ -178,14 +160,14 @@ struct NowPlayingView: View {
                 )
                 .disabled(model.currentAudioURL == nil || model.duration <= 0)
                 .accessibilityLabel("播放进度")
-                .tint(BrandStyle.accent)
+                .tint(palette.accent)
                 HStack {
                     Text(formatTime(seekPreview ?? model.position))
                     Spacer()
                     Text(formatTime(model.duration))
                 }
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondary)
             }
 
             HStack(spacing: 42) {
@@ -204,7 +186,7 @@ struct NowPlayingView: View {
                 } label: {
                     Image(systemName: model.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 66))
-                        .foregroundStyle(BrandStyle.accent)
+                        .foregroundStyle(palette.accent)
                 }
                 .disabled(model.currentAudioURL == nil)
                 .accessibilityLabel(model.isPlaying ? "暂停" : "播放")
@@ -223,13 +205,13 @@ struct NowPlayingView: View {
 
             Text(model.status)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
 
             HStack(spacing: 12) {
                 Button(action: model.toggleShuffle) {
                     Image(systemName: "shuffle")
-                        .foregroundStyle(model.shuffleEnabled ? BrandStyle.accent : .secondary)
+                        .foregroundStyle(model.shuffleEnabled ? palette.accent : .secondary)
                         .frame(minWidth: 32, minHeight: 44)
                         .accessibilityLabel(model.shuffleEnabled ? "关闭随机" : "开启随机")
                 }
@@ -263,13 +245,15 @@ struct NowPlayingView: View {
                 .disabled(model.currentAudioURL == nil)
             }
             .font(.subheadline)
-            .tint(BrandStyle.accent)
+            .tint(palette.accent)
         }
     }
 }
 
 struct ArtworkView: View {
     let image: UIImage?
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         ZStack {
@@ -279,18 +263,18 @@ struct ArtworkView: View {
                     .scaledToFill()
             } else {
                 LinearGradient(
-                    colors: [BrandStyle.accent.opacity(0.28), BrandStyle.accent.opacity(0.08)],
+                    colors: [palette.accent.opacity(0.28), palette.accent.opacity(0.08)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 Image(systemName: "waveform")
                     .font(.system(size: 76, weight: .light))
-                    .foregroundStyle(BrandStyle.accent)
+                    .foregroundStyle(palette.accent)
             }
         }
         .frame(maxWidth: .infinity)
         .aspectRatio(1, contentMode: .fit)
-        .background(BrandStyle.contentBackground)
+        .background(palette.contentBackground)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .shadow(color: .black.opacity(0.12), radius: 16, y: 8)
         .accessibilityLabel(image == nil ? "无封面" : "专辑封面")
@@ -314,6 +298,8 @@ struct MediaLibraryView: View {
                 || item.audioPath.lowercased().contains(query)
         }
     }
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -345,9 +331,9 @@ struct MediaLibraryView: View {
                     }
                 }
             }
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("媒体库")
             .searchable(
                 text: $searchText,
@@ -371,18 +357,20 @@ struct TrackRow: View {
     let subtitle: String
     let playing: Bool
 
+    @Environment(\.brandPalette) private var palette
+
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: playing ? "speaker.wave.2.fill" : "music.note")
-                .foregroundStyle(BrandStyle.accent)
+                .foregroundStyle(palette.accent)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.foreground)
                     .lineLimit(1)
                 Text(subtitle)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
         }
@@ -394,6 +382,8 @@ struct BrowseView: View {
     @ObservedObject var model: PlayerModel
     let onAddFile: () -> Void
     let onAddFolder: () -> Void
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -415,20 +405,20 @@ struct BrowseView: View {
                     .disabled(!model.canRestoreSelection)
                     Text("包含 CUE 和 LRC 时，建议选择整个文件夹。")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                 }
                 if let url = model.currentAudioURL {
                     Section("当前来源") {
                         LabeledContent("文件", value: url.lastPathComponent)
                         Text(url.path)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondary)
                             .textSelection(.enabled)
                     }
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("浏览")
         }
     }
@@ -436,10 +426,19 @@ struct BrowseView: View {
 
 struct SettingsView: View {
     @ObservedObject var model: PlayerModel
+    let colorMode: Binding<String>
+    let themeID: Binding<String>
+    let barStyle: Binding<String>
     let onAddFile: () -> Void
     let onAddFolder: () -> Void
-    @AppStorage("settings.colorMode") private var colorMode = "dark"
     @State private var volumePreview: Double?
+    @State private var showFFmpegLicenses = false
+
+    @Environment(\.brandPalette) private var palette
+
+    private var theme: BrandTheme {
+        BrandTheme(rawValue: themeID.wrappedValue) ?? .terminal
+    }
 
     var body: some View {
         NavigationStack {
@@ -450,7 +449,7 @@ struct SettingsView: View {
                             Text("音量")
                             Spacer()
                             Text("\(Int((volumePreview ?? model.volume) * 100))%")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondary)
                         }
                         Slider(
                             value: Binding(
@@ -476,10 +475,22 @@ struct SettingsView: View {
                     )
                 }
                 Section("界面") {
-                    Picker("经典灰阶", selection: $colorMode) {
-                        Text("深色").tag("dark")
-                        Text("浅色").tag("light")
-                        Text("跟随系统").tag("system")
+                    Picker("皮肤 / 配色", selection: themeID) {
+                        ForEach(BrandTheme.allCases) { theme in
+                            Text(theme.name).tag(theme.rawValue)
+                        }
+                    }
+                    if theme.followsSystemAppearance {
+                        Picker("外观", selection: colorMode) {
+                            Text("深色").tag("dark")
+                            Text("浅色").tag("light")
+                            Text("跟随系统").tag("system")
+                        }
+                    }
+                    Picker("频谱字符", selection: barStyle) {
+                        ForEach(SpectrumCharacterStyle.allCases) { style in
+                            Text(style.name).tag(style.rawValue)
+                        }
                     }
                 }
                 Section("文件与授权") {
@@ -496,6 +507,9 @@ struct SettingsView: View {
                     LabeledContent("后台音频", value: "已启用")
                     LabeledContent("系统媒体控制", value: "已接入")
                 }
+                Section("开源许可") {
+                    Button("FFmpeg 开源许可（LGPL）") { showFFmpegLicenses = true }
+                }
                 Section("内置样本") {
                     Button("播放 WAV 样本") { model.playBundledSample() }
                     Button("播放 FLAC 样本") { model.playBundledFlac() }
@@ -508,7 +522,7 @@ struct SettingsView: View {
                     if !model.verificationText.isEmpty {
                         Text(model.verificationText)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                 }
                 Section {
@@ -517,15 +531,62 @@ struct SettingsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("设置")
+            .sheet(isPresented: $showFFmpegLicenses) {
+                FFmpegLicenseView()
+            }
         }
+    }
+}
+
+private struct FFmpegLicenseView: View {
+    @Environment(\.brandPalette) private var palette
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    licenseSection("说明", resource: "NOTICE.txt")
+                    licenseSection("版本与构建", resource: "VERSIONS.txt")
+                    licenseSection("替换、重链与重签", resource: "RELINK.txt")
+                    licenseSection("GNU LGPL-2.1", resource: "licenses/COPYING.LGPLv2.1")
+                    licenseSection("GNU GPL-2.0（参考文本）", resource: "licenses/COPYING.GPLv2")
+                }
+                .padding(20)
+            }
+            .background(palette.windowBackground)
+            .navigationTitle("FFmpeg 许可")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func licenseSection(_ title: String, resource: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.headline)
+            Text(readFFmpegResource(resource))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(palette.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func readFFmpegResource(_ path: String) -> String {
+        guard let url = Bundle.main.url(forResource: path, withExtension: nil, subdirectory: "ffmpeg"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "缺少许可资源：\(path)"
+        }
+        return text
     }
 }
 
 struct MiniPlayerView: View {
     @ObservedObject var model: PlayerModel
     let onTap: () -> Void
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         HStack(spacing: 10) {
@@ -538,20 +599,20 @@ struct MiniPlayerView: View {
                                 .scaledToFill()
                         } else {
                             Image(systemName: "music.note")
-                                .foregroundStyle(BrandStyle.accent)
+                                .foregroundStyle(palette.accent)
                         }
                     }
                     .frame(width: 42, height: 42)
-                    .background(BrandStyle.raisedBackground)
+                    .background(palette.raisedBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(model.trackName)
                             .font(.subheadline)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(palette.foreground)
                             .lineLimit(1)
                         Text(model.isPlaying ? "正在播放" : "已暂停")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                 }
             }
@@ -578,7 +639,7 @@ struct MiniPlayerView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, 10)
         .padding(.bottom, 4)
-        .tint(BrandStyle.accent)
+        .tint(palette.accent)
     }
 }
 
@@ -589,31 +650,35 @@ struct EmptyStateView: View {
     let actionTitle: String
     let action: () -> Void
 
+    @Environment(\.brandPalette) private var palette
+
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: symbol)
                 .font(.system(size: 48, weight: .light))
-                .foregroundStyle(BrandStyle.accent)
+                .foregroundStyle(palette.accent)
             Text(title)
                 .font(.title2.weight(.semibold))
             Text(message)
                 .font(.body)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
             Button(actionTitle, action: action)
                 .buttonStyle(.borderedProminent)
-                .tint(BrandStyle.accent)
+                .tint(palette.accent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
-        .background(BrandStyle.windowBackground)
+        .background(palette.windowBackground)
     }
 }
 
 struct CueTracksView: View {
     @ObservedObject var model: PlayerModel
     @Environment(\.dismiss) private var dismiss
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -632,7 +697,7 @@ struct CueTracksView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle(model.albumName ?? "CUE 分轨")
             .navigationBarTitleDisplayMode(.inline)
         }
@@ -642,6 +707,8 @@ struct CueTracksView: View {
 
 struct TrackInfoView: View {
     @ObservedObject var model: PlayerModel
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -660,13 +727,13 @@ struct TrackInfoView: View {
                     if let url = model.currentAudioURL {
                         Text(url.path)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondary)
                             .textSelection(.enabled)
                     }
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("曲目信息")
         }
         .presentationDetents([.medium, .large])
@@ -685,6 +752,8 @@ struct PlaylistView: View {
     let onShowPlayer: () -> Void
     let onExport: () -> Void
     @State private var showClearConfirmation = false
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         NavigationStack {
@@ -722,9 +791,9 @@ struct PlaylistView: View {
                     }
                 }
             }
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("播放列表")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -733,7 +802,7 @@ struct PlaylistView: View {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button(action: model.toggleShuffle) {
                         Image(systemName: "shuffle")
-                            .foregroundStyle(model.shuffleEnabled ? BrandStyle.accent : .secondary)
+                            .foregroundStyle(model.shuffleEnabled ? palette.accent : .secondary)
                             .accessibilityLabel(model.shuffleEnabled ? "关闭随机" : "开启随机")
                     }
                     Button(action: model.cycleRepeatMode) {
@@ -771,34 +840,74 @@ struct PlaylistView: View {
 
 struct VisualizationView: View {
     @ObservedObject var model: PlayerModel
+    let barStyle: String
+
+    @Environment(\.brandPalette) private var palette
+
+    private func spectrum(wideLayout: Bool) -> SpectrumView {
+        SpectrumView(
+            left: model.spectrumLeft,
+            right: model.spectrumRight,
+            levelLeft: model.levelLeft,
+            levelRight: model.levelRight,
+            trackID: model.currentAudioURL?.path ?? "",
+            wideLayout: wideLayout,
+            barStyle: barStyle
+        )
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                VStack(spacing: 6) {
-                    Text(model.trackName)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    Text(model.status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            GeometryReader { proxy in
+                let dashboardLayout = proxy.size.width >= 700 && proxy.size.height >= 320
+                let expandedVertical = !dashboardLayout && proxy.size.width >= 500 && proxy.size.height >= 600
+                let cardHeight: CGFloat? = expandedVertical
+                    ? nil
+                    : min(420, max(240, proxy.size.height * 0.48))
+                let cardMaxHeight: CGFloat? = expandedVertical ? .infinity : nil
+                VStack(spacing: dashboardLayout ? 18 : 24) {
+                    VStack(spacing: 6) {
+                        Text(model.trackName)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(palette.title)
+                            .lineLimit(1)
+                        Text(model.status)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondary)
+                    }
+                    if dashboardLayout {
+                        spectrum(wideLayout: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(palette.contentBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    } else {
+                        spectrum(wideLayout: false)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: cardHeight)
+                            .frame(maxHeight: cardMaxHeight)
+                            .background(palette.contentBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        if expandedVertical {
+                            HStack(spacing: 24) {
+                                LevelMeter(label: "L", value: model.levelLeft, barStyle: barStyle)
+                                LevelMeter(label: "R", value: model.levelRight, barStyle: barStyle)
+                            }
+                        } else {
+                            VStack(spacing: 8) {
+                                LevelMeter(label: "L", value: model.levelLeft, barStyle: barStyle)
+                                LevelMeter(label: "R", value: model.levelRight, barStyle: barStyle)
+                            }
+                            Spacer()
+                        }
+                    }
                 }
-                SpectrumView(left: model.spectrumLeft, right: model.spectrumRight)
-                    .frame(maxWidth: 760)
-                    .frame(height: 300)
-                    .background(BrandStyle.contentBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                HStack(spacing: 24) {
-                    LevelMeter(label: "L", value: model.levelLeft)
-                    LevelMeter(label: "R", value: model.levelRight)
-                }
-                Spacer()
+                .padding(.horizontal, dashboardLayout ? 32 : 24)
+                .padding(.vertical, dashboardLayout ? 20 : 24)
             }
-            .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .scrollContentBackground(.hidden)
-            .background(BrandStyle.windowBackground)
+            .background(palette.windowBackground)
             .navigationTitle("可视化")
             .navigationBarTitleDisplayMode(.inline)
         }
@@ -808,42 +917,343 @@ struct VisualizationView: View {
 struct SpectrumView: View {
     let left: [Float]
     let right: [Float]
+    let levelLeft: Float
+    let levelRight: Float
+    let trackID: String
+    let wideLayout: Bool
+    let barStyle: String
+    @State private var peaks: [Double] = []
+    @State private var lastUpdate: Double?
+
+    @Environment(\.brandPalette) private var palette
+
+    private var style: SpectrumCharacterStyle {
+        SpectrumCharacterStyle(rawValue: barStyle) ?? .matrix
+    }
+
+    private var levels: [Double] {
+        let count = max(left.count, right.count)
+        return (0..<count).map { index in
+            let leftValue = left.indices.contains(index) ? Double(left[index]) : 0
+            let rightValue = right.indices.contains(index) ? Double(right[index]) : 0
+            let value = (leftValue + rightValue) / 2
+            return value.isFinite ? min(1, max(0, value)) : 0
+        }
+    }
+
+    var body: some View {
+        Group {
+            if wideLayout {
+                HStack(spacing: 24) {
+                    SpectrumCanvas(levels: levels, peaks: peaks, style: style)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("频段")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.secondary)
+                        bandMeters
+                        Spacer(minLength: 12)
+                        Text("电平")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.secondary)
+                        LevelMeter(label: "L", value: levelLeft, barStyle: barStyle)
+                        LevelMeter(label: "R", value: levelRight, barStyle: barStyle)
+                    }
+                    .frame(width: 240)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    SpectrumCanvas(levels: levels, peaks: peaks, style: style)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    bandMeters
+                }
+            }
+        }
+        .padding(wideLayout ? 20 : 14)
+        .onAppear(perform: resetPeaks)
+        .onDisappear { lastUpdate = nil }
+        .onChange(of: left) { _ in updatePeaks() }
+        .onChange(of: trackID) { _ in resetPeaks() }
+        .accessibilityLabel("左右声道平均字符频谱、峰值保持帽与高中低三桶")
+    }
+
+    @ViewBuilder
+    private var bandMeters: some View {
+        VStack(spacing: 4) {
+            CharacterMeter(
+                label: "高",
+                value: bandMax(from: levels.count * 2 / 3, to: levels.count),
+                activeColor: palette.bandHigh,
+                style: style,
+                isBand: true
+            )
+            CharacterMeter(
+                label: "中",
+                value: bandMax(from: levels.count / 3, to: levels.count * 2 / 3),
+                activeColor: palette.bandMid,
+                style: style,
+                isBand: true
+            )
+            CharacterMeter(
+                label: "低",
+                value: bandMax(from: 0, to: levels.count / 3),
+                activeColor: palette.bandLow,
+                style: style,
+                isBand: true
+            )
+        }
+    }
+
+    private func bandMax(from: Int, to: Int) -> Double {
+        let lower = min(max(0, from), levels.count)
+        let upper = min(max(lower, to), levels.count)
+        guard lower < upper else { return 0 }
+        return levels[lower..<upper].max() ?? 0
+    }
+
+    private func resetPeaks() {
+        peaks = Array(repeating: 0, count: levels.count)
+        lastUpdate = nil
+        updatePeaks()
+    }
+
+    private func updatePeaks() {
+        let current = levels
+        if peaks.count != current.count {
+            peaks = Array(repeating: 0, count: current.count)
+            lastUpdate = nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = lastUpdate.map { min(0.5, max(0, now - $0)) } ?? 0
+        lastUpdate = now
+        for (index, level) in current.enumerated() {
+            peaks[index] = max(level, peaks[index] - 0.6 * elapsed)
+        }
+    }
+}
+
+struct SpectrumCanvas: View {
+    let levels: [Double]
+    let peaks: [Double]
+    let style: SpectrumCharacterStyle
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
         Canvas { context, size in
-            let count = 64
-            let spacing = 2.0
-            let width = max(1, (size.width - spacing * Double(count - 1)) / Double(count))
-            for index in 0..<count {
-                let sourceIndex = Int(Double(index) / Double(count) * Double(max(left.count, right.count)))
-                let leftValue = left.indices.contains(sourceIndex) ? Double(left[sourceIndex]) : 0
-                let rightValue = right.indices.contains(sourceIndex) ? Double(right[sourceIndex]) : 0
-                let value = min(1, max(0, (leftValue + rightValue) / 2))
-                let height = max(2, value * size.height)
-                let rect = CGRect(
-                    x: Double(index) * (width + spacing),
-                    y: size.height - height,
-                    width: width,
-                    height: height
+            let font = spectrumFont()
+            let lineHeight = max(16, font.lineHeight + 2)
+            let rowCount = max(2, Int(size.height / lineHeight))
+            let dataRows = rowCount - 1
+            let top = size.height - CGFloat(rowCount) * lineHeight
+            let baselineY = top + CGFloat(dataRows) * lineHeight
+            let timeTick = UInt64((ProcessInfo.processInfo.systemUptime * 10).rounded(.down))
+            var rng = timeTick
+
+            if palette.blockSpectrum {
+                drawSolidSpectrum(
+                    context: context,
+                    size: size,
+                    font: font,
+                    lineHeight: lineHeight,
+                    dataRows: dataRows,
+                    baselineY: baselineY
                 )
-                context.fill(Path(rect), with: .color(BrandStyle.accent))
+                return
+            }
+
+            let attributes = [NSAttributedString.Key.font: font]
+            let cellWidth = max(1, (style.sample as NSString).size(withAttributes: attributes).width)
+            let columns = min(levels.count, max(1, Int(size.width / cellWidth)))
+            guard columns > 0 else { return }
+            let columnWidth = size.width / CGFloat(columns)
+            let displayLevels = poolSpectrumToColumns(levels, columns: columns)
+            let displayPeaks = poolSpectrumToColumns(peaks, columns: columns)
+            let pool = style.pool
+
+            for row in 0..<dataRows {
+                let fromBottom = dataRows - row
+                let y = top + (CGFloat(row) + 0.5) * lineHeight
+                for column in 0..<columns {
+                    let barHeight = Int((displayLevels[column] * Double(dataRows)).rounded(.up))
+                    let peakHeight = Int((displayPeaks[column] * Double(dataRows)).rounded(.up))
+                    let color: Color
+                    if peakHeight > 0 && fromBottom == peakHeight {
+                        color = palette.spectrumPeak
+                    } else if barHeight > 0 && fromBottom <= barHeight {
+                        color = palette.spectrumBar
+                    } else {
+                        continue
+                    }
+                    let character = pool[Int(nextSpectrumRandom(&rng) % UInt64(pool.count))]
+                    context.draw(
+                        Text(character).font(Font(font)).foregroundColor(color),
+                        at: CGPoint(x: (CGFloat(column) + 0.5) * columnWidth, y: y),
+                        anchor: .center
+                    )
+                }
+            }
+
+            let baseline = style == .hanzi ? "──" : "─"
+            for column in 0..<columns {
+                context.draw(
+                    Text(baseline).font(Font(font)).foregroundColor(palette.spectrumGrid),
+                    at: CGPoint(
+                        x: (CGFloat(column) + 0.5) * columnWidth,
+                        y: baselineY + lineHeight / 2
+                    ),
+                    anchor: .center
+                )
             }
         }
-        .padding(16)
-        .accessibilityLabel("左右声道平均频谱")
+    }
+
+    private func drawSolidSpectrum(
+        context: GraphicsContext,
+        size: CGSize,
+        font: UIFont,
+        lineHeight: CGFloat,
+        dataRows: Int,
+        baselineY: CGFloat
+    ) {
+        let attributes = [NSAttributedString.Key.font: font]
+        let unitWidth = max(1, ("M" as NSString).size(withAttributes: attributes).width)
+        let columns = min(levels.count, max(1, Int(size.width / (unitWidth * 3))))
+        guard columns > 0 else { return }
+        let columnWidth = size.width / CGFloat(columns)
+        let displayLevels = poolSpectrumToColumns(levels, columns: columns)
+        let displayPeaks = poolSpectrumToColumns(peaks, columns: columns)
+        let spectrumHeight = CGFloat(dataRows) * lineHeight
+
+        for column in 0..<columns {
+            let barHeight = CGFloat(Int((displayLevels[column] * Double(dataRows)).rounded(.up)))
+                / CGFloat(dataRows) * spectrumHeight
+            let peakHeight = CGFloat(Int((displayPeaks[column] * Double(dataRows)).rounded(.up)))
+                / CGFloat(dataRows) * spectrumHeight
+            let x = CGFloat(column) * columnWidth
+            let barRect = CGRect(
+                x: x,
+                y: baselineY - barHeight,
+                width: columnWidth * 2 / 3,
+                height: barHeight
+            )
+            context.fill(Path(barRect), with: .color(palette.spectrumBar))
+            if peakHeight > barHeight {
+                let peakRect = CGRect(
+                    x: x,
+                    y: baselineY - peakHeight,
+                    width: columnWidth * 2 / 3,
+                    height: peakHeight - barHeight
+                )
+                context.fill(Path(peakRect), with: .color(palette.spectrumPeak))
+            }
+        }
+        context.fill(
+            Path(CGRect(x: 0, y: baselineY, width: size.width, height: 1)),
+            with: .color(palette.spectrumGrid)
+        )
+    }
+}
+
+struct CharacterMeter: View {
+    let label: String
+    let value: Double
+    let activeColor: Color
+    let style: SpectrumCharacterStyle
+    let isBand: Bool
+
+    @Environment(\.brandPalette) private var palette
+
+    var body: some View {
+        let font = spectrumFont()
+        Canvas { context, size in
+            let attributes = [NSAttributedString.Key.font: font]
+            let level = value.isFinite ? min(1, max(0, value)) : 0
+            let prefix = isBand ? "\(label) " : String(format: "%@ %3.0f%% ", label, level * 100)
+            let prefixWidth = (prefix as NSString).size(withAttributes: attributes).width
+            let cellWidth = max(1, (style.sample as NSString).size(withAttributes: attributes).width)
+            let columns = max(0, Int((size.width - prefixWidth) / cellWidth))
+            let active = Int((level * Double(columns)).rounded(.up))
+            let centerY = size.height / 2
+
+            context.draw(
+                Text(prefix)
+                    .font(Font(font))
+                    .foregroundColor(isBand ? palette.secondary : palette.accent),
+                at: CGPoint(x: 0, y: centerY),
+                anchor: .leading
+            )
+
+            let levelPool = ["░", "▒", "▓", "█", "#", "@", "*", "+"]
+            let bandPool = ["█", "▓", "▒", "░"]
+            var rng = UInt64((ProcessInfo.processInfo.systemUptime * 10).rounded(.down))
+            if label == "R" { rng = rng &+ 0xc0ffee }
+            for column in 0..<columns {
+                let activeCell = column < active
+                let character: String
+                if !activeCell {
+                    character = "·"
+                } else if isBand && style == .matrix {
+                    character = bandPool[min(column * bandPool.count / max(columns, 1), bandPool.count - 1)]
+                } else {
+                    let pool = !isBand && style == .matrix ? levelPool : style.pool
+                    character = pool[Int(nextSpectrumRandom(&rng) % UInt64(pool.count))]
+                }
+                context.draw(
+                    Text(character)
+                        .font(Font(font))
+                        .foregroundColor(activeCell ? activeColor : palette.spectrumGrid),
+                    at: CGPoint(x: prefixWidth + (CGFloat(column) + 0.5) * cellWidth, y: centerY),
+                    anchor: .center
+                )
+            }
+        }
+        .frame(height: max(22, font.lineHeight + 4))
     }
 }
 
 struct LevelMeter: View {
     let label: String
     let value: Float
+    let barStyle: String
+
+    @Environment(\.brandPalette) private var palette
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.caption.monospacedDigit())
-            ProgressView(value: min(1, max(0, Double(value))))
-                .tint(BrandStyle.accent)
+        let rawLevel = Double(value)
+        let level = rawLevel.isFinite ? min(1, max(0, rawLevel)) : 0
+        let color = if level < 0.6 {
+            palette.levelLow
+        } else if level < 0.85 {
+            palette.levelMid
+        } else {
+            palette.levelHigh
         }
+        CharacterMeter(
+            label: label,
+            value: level,
+            activeColor: color,
+            style: SpectrumCharacterStyle(rawValue: barStyle) ?? .matrix,
+            isBand: false
+        )
+        .accessibilityLabel("\(label) 电平 \(Int(level * 100))%")
+    }
+}
+
+private func spectrumFont() -> UIFont {
+    let size = UIFont.preferredFont(forTextStyle: .caption1).pointSize
+    return UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+}
+
+private func poolSpectrumToColumns(_ values: [Double], columns: Int) -> [Double] {
+    guard columns > 0 else { return [] }
+    guard !values.isEmpty else { return Array(repeating: 0, count: columns) }
+    if columns >= values.count {
+        return values + Array(repeating: 0, count: columns - values.count)
+    }
+    return (0..<columns).map { column in
+        let start = column * values.count / columns
+        let end = max(start + 1, (column + 1) * values.count / columns)
+        return values[start..<min(end, values.count)].max() ?? 0
     }
 }

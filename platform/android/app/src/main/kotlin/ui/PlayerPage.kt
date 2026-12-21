@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import java.io.File
 import tuneux.android.stage0.EffectsStore
+import tuneux.android.stage0.CueLoader
 import tuneux.android.stage0.EngineHolder
 import tuneux.android.stage0.FavoritesStore
 import tuneux.android.stage0.LibraryStore
@@ -53,10 +54,15 @@ fun NowPlayingPage(
 ) {
     androidx.compose.foundation.layout.BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val landscape = maxWidth > maxHeight && maxWidth >= 600.dp
+        val compactCover = if (maxHeight < 600.dp) {
+            Modifier.height(maxHeight * 0.55f)
+        } else {
+            Modifier.fillMaxWidth()
+        }
         if (landscape) {
             Row(modifier = Modifier.fillMaxSize().padding(24.dp)) {
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    NowPlayingCover(assets)
+                    NowPlayingCover(assets, Modifier.fillMaxHeight(0.55f))
                 }
                 Column(
                     modifier = Modifier
@@ -80,7 +86,7 @@ fun NowPlayingPage(
                 verticalArrangement = if (tabletop) Arrangement.Top else Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                NowPlayingCover(assets)
+                NowPlayingCover(assets, compactCover)
                 NowPlayingDetails(title, position, duration, playing, assets, onNavigate, tabletop)
             }
         }
@@ -88,28 +94,40 @@ fun NowPlayingPage(
 }
 
 @Composable
-fun NowPlayingCover(assets: NowPlayingAssets) {
-    assets.cover?.let { bitmap ->
-        androidx.compose.foundation.Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = tr("封面", "Cover"),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp)
-                .pointerInput(Unit) {
-                    var drag = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { drag = 0f },
-                        onHorizontalDrag = { _, amount -> drag += amount },
-                        onDragEnd = {
-                            if (drag > 80f) EngineHolder.prev()
-                            else if (drag < -80f) EngineHolder.next()
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { EngineHolder.togglePlayPause() })
-                },
+fun NowPlayingCover(assets: NowPlayingAssets, modifier: Modifier = Modifier.fillMaxWidth()) {
+    Box(
+        modifier = modifier
+            .padding(bottom = 12.dp)
+            .aspectRatio(1f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .pointerInput(Unit) {
+                var drag = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { drag = 0f },
+                    onHorizontalDrag = { _, amount -> drag += amount },
+                    onDragEnd = {
+                        if (drag > 80f) EngineHolder.prev()
+                        else if (drag < -80f) EngineHolder.next()
+                    },
+                )
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { EngineHolder.togglePlayPause() })
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        assets.cover?.let { bitmap ->
+            androidx.compose.foundation.Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = tr("封面", "Cover"),
+                modifier = Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            )
+        } ?: Icon(
+            Icons.Filled.MusicNote,
+            contentDescription = tr("暂无封面", "No cover"),
+            modifier = Modifier.size(72.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -129,6 +147,7 @@ fun NowPlayingDetails(
     val currentPath by EngineHolder.currentPath.collectAsState()
     val library by LibraryStore.metadata.collectAsState()
     val track = library[currentPath]
+    val cue = CueLoader.parseEntry(currentPath)
     var shuffle by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(SettingsStore.shuffle(context))
     }
@@ -152,8 +171,15 @@ fun NowPlayingDetails(
     }
 
     Text(title, style = MaterialTheme.typography.titleLarge)
-    track?.artist?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
-    track?.album?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    (cue?.performer ?: track?.artist)?.takeIf { it.isNotBlank() }?.let {
+        Text(it, style = MaterialTheme.typography.bodyLarge)
+    }
+    (cue?.albumTitle ?: track?.album)?.takeIf { it.isNotBlank() }?.let {
+        Text(it, style = MaterialTheme.typography.bodyMedium)
+    }
+    (cue?.trackNumber?.toString() ?: track?.trackNumber?.toString())?.let {
+        Text(tr("曲号：$it", "Track: $it"), style = MaterialTheme.typography.bodyMedium)
+    }
     Text(
         "${formatTime(seekPreview?.let { it * duration } ?: position)} / ${formatTime(duration)}",
         modifier = Modifier.padding(vertical = 8.dp),
@@ -181,7 +207,7 @@ fun NowPlayingDetails(
         Button(onClick = { EngineHolder.next() }) { Icon(Icons.Filled.SkipNext, contentDescription = tr("下一曲", "Next")) }
     }
     // 次级控制行（图标行，可横向滚动）：循环 / 随机 / 音效 / 睡眠定时 /
-    // 歌词开关 / 可视化 / 队列 / 信息 / 收藏。状态以填充图标与主题色表达。
+    // 歌词开关 / 频谱 / 队列 / 信息 / 收藏。状态以填充图标与主题色表达。
     androidx.compose.foundation.lazy.LazyRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier.fillMaxWidth(),
@@ -242,7 +268,7 @@ fun NowPlayingDetails(
         }
         item {
             androidx.compose.material3.IconButton(onClick = { onNavigate(5) }) {
-                Icon(Icons.Filled.BarChart, contentDescription = tr("可视化", "Visual"))
+                Icon(Icons.Filled.BarChart, contentDescription = tr("频谱", "Spectrum"))
             }
         }
         item {
@@ -275,40 +301,55 @@ fun NowPlayingDetails(
         }
     }
     if (showLyrics) {
-    assets.lyrics?.let { text ->
-        val lines = rememberLyricLines(text)
-        // 纯文本歌词（无时间戳行）全部记为 0.0：此时不高亮跟随、不自动滚动，
-        // 否则 indexOfLast 恒选最后一行并滚到底。
-        val timed = lines.any { it.first > 0.0 }
-        val current = if (timed) {
-            lines.indexOfLast { it.first <= position }.coerceAtLeast(0)
-        } else {
-            0
-        }
-        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-        androidx.compose.runtime.LaunchedEffect(current) {
-            if (timed && lines.isNotEmpty()) listState.animateScrollToItem(current)
-        }
-        // 高度必须有上限：本组件常处于外层 verticalScroll 内，LazyColumn 收到
-        // 无限高约束会在运行期抛异常。heightIn 同时让
-        // 长歌词在内部滚动、短歌词自适应当前高度。
-        androidx.compose.foundation.lazy.LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 16.dp)
-                .heightIn(max = 360.dp),
-        ) {
-            items(lines.size) { index ->
-                val (time, line) = lines[index]
-                Text(
-                    line,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (timed && index == current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                )
+        assets.lyrics?.let { text ->
+            val lines = remember(text) { rememberLyricLines(text) }
+            // 纯文本歌词不高亮跟随、不自动滚动；时间歌词优先保证当前行可见。
+            val timed = lines.any { it.first > 0.0 }
+            val current = if (timed) {
+                lines.indexOfLast { it.first <= position }.coerceAtLeast(0)
+            } else {
+                0
             }
-        }
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+            androidx.compose.runtime.LaunchedEffect(text) {
+                listState.scrollToItem(0)
+            }
+            androidx.compose.runtime.LaunchedEffect(current, text) {
+                if (timed && lines.isNotEmpty()) {
+                    listState.animateScrollToItem(current)
+                }
+            }
+            // 高度必须有上限，避免外层 verticalScroll 的无限高约束。时间歌词
+            // 约三行高，确保当前行能在内部跟随滚动；纯文本不跟随，保持自适应。
+            androidx.compose.foundation.lazy.LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp)
+                    .heightIn(max = if (timed) 240.dp else 360.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(lines.size) { index ->
+                    val active = timed && index == current
+                    Text(
+                        lines[index].second,
+                        style = if (active) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (active) androidx.compose.ui.text.font.FontWeight.Bold else null,
+                        color = if (active) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (active) MaterialTheme.colorScheme.surfaceVariant
+                                else androidx.compose.ui.graphics.Color.Transparent,
+                                androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
         }
     }
     if (sleepDialog) {

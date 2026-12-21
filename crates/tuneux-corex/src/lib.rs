@@ -32,12 +32,19 @@ pub use audio::codec::decoder::open_backend;
 pub use audio::{
     open_backend_source, probe_metadata, probe_metadata_source, probe_sample_rate_source, spectrum,
     AudioCmd, AudioParams, CompressorParams, Engine, EqParams, FilterParams, MediaSource,
-    OutputBackend, OutputCallback, OutputCallbackFactory, OutputConfig, OutputDevice,
-    OutputSampleFormat, OutputStream, PlaybackMedium, PlaybackStatus, PreloadTarget, ProbeTags,
-    ReadSeek, COMP_ATTACK_MAX_MS, COMP_ATTACK_MIN_MS, COMP_MAKEUP_MAX_DB, COMP_MAKEUP_MIN_DB,
-    COMP_RATIO_MAX, COMP_RATIO_MIN, COMP_RELEASE_MAX_MS, COMP_RELEASE_MIN_MS, COMP_SLOTS,
-    COMP_THRESHOLD_MAX_DB, COMP_THRESHOLD_MIN_DB, EQ_BANDS, EQ_FREQS, EQ_GAIN_MAX_DB,
+    MeterSnapshot, OutputBackend, OutputCallback, OutputCallbackFactory, OutputConfig,
+    OutputDevice, OutputSampleFormat, OutputStream, PlaybackMedium, PlaybackStatus, PreloadTarget,
+    ProbeTags, ReadSeek, COMP_ATTACK_MAX_MS, COMP_ATTACK_MIN_MS, COMP_MAKEUP_MAX_DB,
+    COMP_MAKEUP_MIN_DB, COMP_RATIO_MAX, COMP_RATIO_MIN, COMP_RELEASE_MAX_MS, COMP_RELEASE_MIN_MS,
+    COMP_SLOTS, COMP_THRESHOLD_MAX_DB, COMP_THRESHOLD_MIN_DB, EQ_BANDS, EQ_FREQS, EQ_GAIN_MAX_DB,
     EQ_GAIN_MIN_DB, EQ_SLOTS, FILTER_SLOTS, KNOWN_AUDIO_EXTS,
+};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use audio::{
+    register_android_ffmpeg_factory, register_android_ffmpeg_metadata_factory,
+    register_mobile_ffmpeg_factory, register_mobile_ffmpeg_metadata_factory, AndroidFfmpegFactory,
+    AndroidFfmpegMetadataFactory, DecodeError, DecoderBackend, MobileFfmpegFactory,
+    MobileFfmpegMetadataFactory,
 };
 
 /// 测试专用入口：解码后端工厂 + 后端 trait + 错误类型。

@@ -69,6 +69,15 @@ pub struct App {
     /// 音乐文件）。如果以后有"重新读取文件元数据"需求再补 mtime 校验。
     pub metadata_cache: std::collections::HashMap<PathBuf, metadata::TrackMetadata>,
     pub scan_pool: tuneux_mediax::scan_pool::ScanPool,
+    /// 后台元数据预取池：补齐播放列表里尚未读到时长的条目（组头总时长、
+    /// 时长列）。元数据缓存按需填充——只有光标选中的曲目才会读盘，未被
+    /// 看过的曲目时长为空，组头总时长会随光标移动不断变大。
+    pub metadata_pool: tuneux_mediax::metadata_pool::MetadataPool,
+    /// 已提交给预取池、尚未合入的路径（防重复提交同一文件）。
+    pub metadata_pending: std::collections::HashSet<std::path::PathBuf>,
+    /// 元数据缓存的使用序（队尾 = 最近使用）：配合 LRU 上限维护，超限逐出
+    /// 队头（最久未用），但绝不逐出正在播放的曲目。与 replay_gain_order 同范式。
+    pub metadata_order: std::collections::VecDeque<PathBuf>,
     /// ReplayGain 增益缓存：path → 整曲增益（dB）。
     /// 首次播放无缓存（增益 1.0），播放中分析完成后缓存，下次播放生效。
     pub replay_gain_cache: std::collections::BTreeMap<PathBuf, f64>,
@@ -119,9 +128,11 @@ pub struct App {
     pub cover_browser_scroll: usize,
     /// 封面浏览：当前可视格数（渲染时写入，按键层据此让选中滚入可视窗）。
     pub cover_browser_visible: usize,
-    /// 封面网格缩略图缓存：(路径, 目标宽, 目标高) → RGBA 缩略图（None=无封面/解码失败）。
-    /// 封面浏览按需解码一次，避免每帧重复 from_file + 解码 + 缩放。
-    pub cover_thumb_cache: std::collections::HashMap<(PathBuf, u32, u32), Option<image::RgbaImage>>,
+    /// 封面浏览：当前可视列数（渲染时写入，按键层据此做左右移动与按行翻页）。
+    pub cover_browser_cols: usize,
+    /// 封面墙缩略图缓存 + 后台池（三产品共用，口径统一在 mediax）。
+    /// 渲染只读已就绪的缓存；未命中时由 `thumb` 提交后台请求并先返回 None。
+    pub cover_thumbs: tuneux_mediax::CoverThumbStore,
     /// 当前正在播放的文件路径（items 索引对应的 .path）。
     /// 用于：
     /// 1. **记住播放进度**：切曲前/退出前用这个 path 存 position
@@ -142,9 +153,8 @@ pub struct App {
     /// 自动跳（计数饱和在上限），用户手动发起点播（play_and_update_current 的
     /// 手动路径）清零后恢复。
     pub consecutive_failures: u32,
-    /// 渲染帧计数（u64 取模防溢出）。每帧 draw 时 +1，
-    /// 传给电平表的乱码生成器，让柱图字符随帧变化（看起来"活"）。
-    pub frame_tick: u64,
+    /// 频谱字符的 100ms 时间槽，与鼠标、键盘或动画触发的重绘次数无关。
+    pub spectrum_tick: u64,
     /// 频谱峰值保持状态机（频段维度，0.0-1.0），用于"峰值保持白帽"：
     /// 绿柱实时跟随能量，白帽从峰值缓慢下落。RefCell 内部可变，便于渲染侧持 `&App` 更新。
     pub spectrum_peaks: std::cell::RefCell<audio::spectrum::SpectrumPeakHold>,
@@ -157,6 +167,17 @@ pub struct App {
     pub pending_clear: bool,
     /// 清空确认的发起时刻：与提示同寿命（5 秒过期），防止提示消失后误清空。
     pub pending_clear_at: Option<std::time::Instant>,
+}
+
+/// 启动恢复时进入播放列表的条目：只剔除不能成为条目的路径（历史混入的
+/// 封面图 / `.nfo` 等，判据与加载期清洗同源）；**文件暂不存在也保留**——
+/// 外接盘未挂载、文件被移走都不该让列表凭空少一块，清理由 `Ctrl+Y` 显式做。
+fn items_to_restore(items: &[playlist::PlaylistItem]) -> Vec<playlist::PlaylistItem> {
+    items
+        .iter()
+        .filter(|item| tuneux_mediax::m3u::is_playlist_item_path(&item.path))
+        .cloned()
+        .collect()
 }
 
 /// 恢复期元数据回填的路径清单：已失效路径跳过，同一文件只回填一次
@@ -205,6 +226,17 @@ impl App {
         // 启动即下发介质风格，避免配置与声音不一致（介质纯声音修饰、无画面）。
         // 一并下发 ReplayGain 开关（默认关）。
         if let Some(e) = &engine {
+            let log_path = tuneux_commonx::portable_path("tuneux.log", "tuneux");
+            let _ = e.enable_diagnostic_log(&log_path);
+            e.diagnostic_log(
+                "startup",
+                &format!(
+                    "version={} os={} arch={}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            );
             e.set_medium(medium);
             e.set_replay_gain_enabled(config.replay_gain);
         }
@@ -241,14 +273,13 @@ impl App {
         // 恢复上次播放列表：只加入条目——组头/曲序由条目自带的 album/
         // track_number 保证正确，启动期不逐首同步 from_file（内含封面字节
         // 读取，数千条列表会阻塞数十秒）；歌手/时长等元数据由 restore-meta
-        // 线程后台回填（见 restore_meta_rx 字段说明）。失效路径自动跳过。
-        let mut restored_items: Vec<playlist::PlaylistItem> = Vec::new();
-        for item in &playlist_state.items {
-            if !item.path.exists() {
-                continue;
-            }
+        // 线程后台回填（见 restore_meta_rx 字段说明）。
+        // 文件暂不存在的条目**保留**（2026-12-20 站长裁定，与 fx / max 一致）：
+        // 此前静默跳过并随保存落盘，外接盘未挂载时启动一次列表就没了；现在
+        // 由用户用 Ctrl+Y 显式清理。
+        let restored_items = items_to_restore(&playlist_state.items);
+        for item in &restored_items {
             playlist.add(item.clone());
-            restored_items.push(item.clone());
         }
         let (restore_meta_tx, restore_meta_rx) = crossbeam_channel::unbounded();
         {
@@ -303,6 +334,9 @@ impl App {
 
         Self {
             scan_pool: tuneux_mediax::scan_pool::ScanPool::new(),
+            metadata_pool: tuneux_mediax::metadata_pool::MetadataPool::new(),
+            metadata_pending: std::collections::HashSet::new(),
+            metadata_order: std::collections::VecDeque::new(),
             browser: fs_browser::FsBrowser::open(&initial, fs_browser::browser_config()),
             dir_load_tx,
             dir_load_rx,
@@ -337,7 +371,8 @@ impl App {
             cover_browser_sel: 0,
             cover_browser_scroll: 0,
             cover_browser_visible: 0,
-            cover_thumb_cache: std::collections::HashMap::new(),
+            cover_browser_cols: 1,
+            cover_thumbs: tuneux_mediax::CoverThumbStore::new(),
             current_path: None,
             search_mode: false,
             search_query: String::new(),
@@ -345,7 +380,7 @@ impl App {
             last_error: startup_error,
             last_error_at: startup_error_at,
             consecutive_failures: 0,
-            frame_tick: 0,
+            spectrum_tick: 0,
             spectrum_peaks: std::cell::RefCell::new(audio::spectrum::SpectrumPeakHold::default()),
             about_visible: false,
             properties_visible: false,
@@ -938,6 +973,7 @@ mod tests {
             metadata::TrackMetadata {
                 title: Some("稻香".to_string()),
                 artist: Some("周杰伦".to_string()),
+                genre: None,
                 album: Some("魔杰座".to_string()),
                 track_number: Some(1),
                 codec: Some("Mp3".to_string()),
@@ -948,6 +984,7 @@ mod tests {
                 bitrate: Some(320_000),
                 cover: None,
                 lyrics: None,
+                ..Default::default()
             },
         );
         app.current_metadata = app
@@ -1057,6 +1094,7 @@ mod tests {
             metadata::TrackMetadata {
                 title: Some("稻香".to_string()),
                 artist: Some("周杰伦".to_string()),
+                genre: None,
                 album: Some("魔杰座".to_string()),
                 track_number: Some(1),
                 codec: Some("Mp3".to_string()),
@@ -1067,6 +1105,7 @@ mod tests {
                 bitrate: Some(320_000),
                 cover: None,
                 lyrics: None,
+                ..Default::default()
             },
         );
         app.current_metadata = app
@@ -1415,6 +1454,152 @@ mod tests {
         assert!(app.search_mode, "封面关闭后 / 应正常进入搜索");
     }
 
+    /// 封面墙网格导航：放大到 30 列后每行可并排多张，左右键必须能换格。
+    #[test]
+    fn cover_browser_grid_navigation_moves_within_rows() {
+        let mut config = Config::default();
+        let mut app = App::new(&config);
+        // 7 张专辑：按 3 列排布 = 3 行（末行 1 张）。
+        for i in 0..7usize {
+            app.playlist.add(playlist::PlaylistItem {
+                path: PathBuf::from(format!("/music/a{i}/01.mp3")),
+                album: Some(format!("A{i}")),
+                track_number: None,
+                cue: None,
+            });
+        }
+        let _ = app.handle_key(key(KeyCode::Char('c')), &mut config);
+        let _ = app.handle_key(key(KeyCode::Char('c')), &mut config);
+        assert_eq!(app.left_panel, LeftPanel::CoverBrowser);
+        // 渲染侧写入的网格尺寸（测试替身）：3 列、可视 9 格（3 行）。
+        app.cover_browser_cols = 3;
+        app.cover_browser_visible = 9;
+
+        // 行内右移：0 → 1 → 2，到行尾不再动（不换行到下一行）。
+        assert!(app.handle_key(key(KeyCode::Right), &mut config));
+        assert_eq!(app.cover_browser_sel, 1);
+        assert!(app.handle_key(key(KeyCode::Right), &mut config));
+        assert_eq!(app.cover_browser_sel, 2);
+        assert!(app.handle_key(key(KeyCode::Right), &mut config));
+        assert_eq!(app.cover_browser_sel, 2, "行尾右移不应换行");
+
+        // 行首左移不动。
+        assert!(app.handle_key(key(KeyCode::Left), &mut config));
+        assert_eq!(app.cover_browser_sel, 1);
+        assert!(app.handle_key(key(KeyCode::Left), &mut config));
+        assert_eq!(app.cover_browser_sel, 0);
+        assert!(app.handle_key(key(KeyCode::Left), &mut config));
+        assert_eq!(app.cover_browser_sel, 0, "行首左移不应换行");
+
+        // 上下按行移动：0 → 3；行内右移 3 → 4；下移到 7 超出 7 张 → 钳到末位 6。
+        assert!(app.handle_key(key(KeyCode::Down), &mut config));
+        assert_eq!(app.cover_browser_sel, 3);
+        assert!(app.handle_key(key(KeyCode::Right), &mut config));
+        assert_eq!(app.cover_browser_sel, 4);
+        assert!(app.handle_key(key(KeyCode::Down), &mut config));
+        assert_eq!(app.cover_browser_sel, 6, "下行超出末位应钳到最后一张");
+        // 末位（行尾）右移不动。
+        assert!(app.handle_key(key(KeyCode::Right), &mut config));
+        assert_eq!(app.cover_browser_sel, 6);
+
+        // 翻页按行：可见 3 行，共 3 行 → 末行起始 scroll=2，选中落在页首 6。
+        assert!(app.handle_key(key(KeyCode::PageDown), &mut config));
+        assert_eq!(app.cover_browser_scroll, 2);
+        assert_eq!(app.cover_browser_sel, 6);
+        assert!(app.handle_key(key(KeyCode::PageUp), &mut config));
+        assert_eq!(app.cover_browser_scroll, 0);
+        assert_eq!(app.cover_browser_sel, 0);
+    }
+
+    /// 封面墙按行滚动：选中往下走两行（超出可视 2 行）时 scroll 跟上，
+    /// 而不是按「格」滚动导致第二屏错位半行。
+    #[test]
+    fn cover_browser_scroll_follows_selected_row() {
+        let mut config = Config::default();
+        let mut app = App::new(&config);
+        // 12 张专辑，3 列 → 4 行；可视 6 格 = 2 行。
+        for i in 0..12usize {
+            app.playlist.add(playlist::PlaylistItem {
+                path: PathBuf::from(format!("/music/b{i}/01.mp3")),
+                album: Some(format!("B{i}")),
+                track_number: None,
+                cue: None,
+            });
+        }
+        let _ = app.handle_key(key(KeyCode::Char('c')), &mut config);
+        let _ = app.handle_key(key(KeyCode::Char('c')), &mut config);
+        app.cover_browser_cols = 3;
+        app.cover_browser_visible = 6;
+        assert_eq!(app.cover_browser_scroll, 0);
+
+        // 选中走到第 2 行（sel=3）仍在窗内（0..2 行），scroll 不动。
+        assert!(app.handle_key(key(KeyCode::Down), &mut config));
+        assert_eq!(app.cover_browser_sel, 3);
+        assert_eq!(app.cover_browser_scroll, 0);
+
+        // 选中走到第 3 行（sel=6）越出 2 行窗口 → scroll=1。
+        assert!(app.handle_key(key(KeyCode::Down), &mut config));
+        assert_eq!(app.cover_browser_sel, 6);
+        assert_eq!(app.cover_browser_scroll, 1);
+
+        // 再回到第一行 → scroll 跟回 0。
+        assert!(app.handle_key(key(KeyCode::Up), &mut config));
+        assert!(app.handle_key(key(KeyCode::Up), &mut config));
+        assert_eq!(app.cover_browser_sel, 0);
+        assert_eq!(app.cover_browser_scroll, 0);
+    }
+
+    /// 启动恢复保留文件暂不存在的条目（外接盘未挂载 / 文件被移走），
+    /// 只剔除不能成为条目的路径；清理由 Ctrl+Y 显式做。
+    #[test]
+    fn restore_keeps_missing_items_and_drops_non_audio() {
+        let item = |path: &str| playlist::PlaylistItem {
+            path: PathBuf::from(path),
+            album: None,
+            track_number: None,
+            cue: None,
+        };
+        let kept = items_to_restore(&[
+            item("/not-mounted/album/01.flac"),
+            item("/not-mounted/album/cover.jpg"),
+            item("/not-mounted/album/notes.nfo"),
+            item("/not-mounted/list.m3u"),
+        ]);
+        assert_eq!(
+            kept.iter().map(|it| it.path.clone()).collect::<Vec<_>>(),
+            vec![PathBuf::from("/not-mounted/album/01.flac")],
+            "失效的音频条目保留；封面图、nfo、m3u 剔除"
+        );
+    }
+
+    /// Ctrl+Y：检查并移除失效路径——文件不存在的条目被移除、存在的保留；
+    /// 走的是键位分发（基础版没有菜单，这是唯一入口）；没有失效路径时不动列表。
+    #[test]
+    fn ctrl_y_removes_missing_paths() {
+        let tmp = std::env::temp_dir().join("tuneux_remove_missing_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let alive = tmp.join("alive.mp3");
+        fs::File::create(&alive).unwrap();
+        let item = |path: PathBuf| playlist::PlaylistItem {
+            path,
+            album: None,
+            track_number: None,
+            cue: None,
+        };
+        let mut config = Config::default();
+        let mut app = App::new(&config);
+        app.playlist.add(item(tmp.join("gone.mp3")));
+        app.playlist.add(item(alive.clone()));
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(app.handle_key(ctrl_y, &mut config));
+        assert_eq!(app.playlist.len(), 1);
+        assert_eq!(app.playlist.items()[0].path, alive, "只留下文件存在的条目");
+        assert!(app.handle_key(ctrl_y, &mut config));
+        assert_eq!(app.playlist.len(), 1, "没有失效路径时不动列表");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// 恢复期回填路径清单：失效路径跳过、同文件多条目（CUE 分轨/重复）
     /// 只回填一次。
     #[test]
@@ -1532,7 +1717,7 @@ mod tests {
         });
         app.browser.select(index);
         app.handle_browser_enter(&mut config);
-        assert_eq!(app.playlist.len(), 2, "双击应替换为 M3U 内容");
+        assert_eq!(app.playlist.len(), 2, "Enter 应替换为 M3U 内容");
         assert!(app
             .playlist
             .items()

@@ -27,7 +27,7 @@ const SEARCH_LINE_H: u16 = 1;
 /// 事件循环（滚动跟随）都必须从这里取数，禁止各自手写高度公式。
 ///
 /// 高度字段均为"含边框的面板外框高度"；`*_visible_rows` 是去掉
-/// 边框与搜索行后**实际能容纳的内容行数**（直接喂给 ensure_visible）。
+/// 边框与搜索行后**实际能容纳的内容行数**（用于居中滚动计算）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutMetrics {
     /// 终端总列数。

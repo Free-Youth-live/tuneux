@@ -24,6 +24,8 @@ uniffi::setup_scaffolding!();
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod native_ffmpeg;
 #[cfg(target_env = "ohos")]
 mod ohos;
 
@@ -61,6 +63,15 @@ pub fn ffi_abi() -> u32 {
 #[uniffi::export]
 pub fn kernel_bands() -> u32 {
     N_BANDS as u32
+}
+
+/// 内核可播音源扩展名（不含 CUE 等播放列表容器）。
+#[uniffi::export]
+pub fn known_audio_exts() -> Vec<String> {
+    tuneux_corex::KNOWN_AUDIO_EXTS
+        .iter()
+        .map(|ext| (*ext).to_string())
+        .collect()
 }
 
 /// FFI 层错误。
@@ -315,10 +326,24 @@ pub struct PlaybackSnapshot {
     pub level_left: f32,
     /// 右声道电平（0–1）。
     pub level_right: f32,
+    /// 左声道 300ms 滑窗 RMS（DSP 后、音量前）。
+    pub rms_left: f32,
+    /// 右声道 300ms 滑窗 RMS（DSP 后、音量前）。
+    pub rms_right: f32,
+    /// 300ms 滑窗立体声相关系数（-1.0–1.0；静音为 0.0）。
+    pub correlation: f32,
+    /// 左声道当前曲目累计满幅样本数。
+    pub clip_left: u64,
+    /// 右声道当前曲目累计满幅样本数。
+    pub clip_right: u64,
     /// 左声道频谱段值（N_BANDS 段，0–1）。
     pub spectrum_left: Vec<f32>,
     /// 右声道频谱段值（N_BANDS 段，0–1）。
     pub spectrum_right: Vec<f32>,
+    /// 左声道实时时域波形（WAVEFORM_LEN 点，音量之前的 f32 PCM）。
+    pub waveform_left: Vec<f32>,
+    /// 右声道实时时域波形（WAVEFORM_LEN 点，音量之前的 f32 PCM）。
+    pub waveform_right: Vec<f32>,
     /// 源采样率 Hz（后端 open 实测；未知为 None）。
     pub src_sample_rate: Option<u32>,
     /// 源声道数。
@@ -352,15 +377,16 @@ pub struct DecodeFingerprint {
 /// 不经引擎/输出，故可在无声卡环境（CI / 模拟器）离线执行。
 #[uniffi::export]
 pub fn decode_fingerprint(path: String) -> Result<DecodeFingerprint, FfiError> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    native_ffmpeg::install();
     let source = tuneux_corex::MediaSource::from_path(std::path::Path::new(&path));
-    let (meta, _) =
-        tuneux_corex::probe_metadata_source(&source).ok_or_else(|| FfiError::DecodeFailed {
-            reason: "元数据探测失败".to_string(),
-        })?;
     let mut backend =
         tuneux_corex::open_backend_source(&source).map_err(|e| FfiError::DecodeFailed {
             reason: e.to_string(),
         })?;
+    let meta = tuneux_corex::probe_metadata_source(&source)
+        .map(|(meta, _)| meta)
+        .unwrap_or_else(|| backend.params().clone());
 
     // FNV-1a（64 位）逐样本位型累计：纯整数运算，跨平台/跨构建确定性。
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -717,6 +743,8 @@ impl FfiEngine {
     /// 启动音频引擎（创建音频线程与解码线程），立即返回。
     #[uniffi::constructor]
     pub fn new(initial_volume: f32) -> Result<Arc<Self>, FfiError> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        native_ffmpeg::install();
         let engine = {
             #[cfg(target_env = "ohos")]
             {
@@ -736,6 +764,29 @@ impl FfiEngine {
             pump_stop: Arc::new(AtomicBool::new(false)),
             pump_started: AtomicBool::new(false),
         }))
+    }
+
+    /// 启用应用沙盒内的滚动诊断日志；返回是否成功创建。
+    pub fn enable_diagnostic_log(&self, path: String) -> bool {
+        let path = std::path::PathBuf::from(path);
+        if self.engine.enable_diagnostic_log(&path).is_err() {
+            return false;
+        }
+        self.engine.diagnostic_log(
+            "startup",
+            &format!(
+                "version={} os={} arch={}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
+        true
+    }
+
+    /// 记录原生壳的播放操作或生命周期事件。
+    pub fn diagnostic_log(&self, event: String, detail: String) {
+        self.engine.diagnostic_log(&event, &detail);
     }
 
     /// 下发播放命令（非阻塞，入引擎既有队列）。
@@ -767,7 +818,9 @@ impl FfiEngine {
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let status = self.engine.status();
         let (level_left, level_right) = self.engine.level_lr();
+        let meter = self.engine.metering();
         let [spectrum_left, spectrum_right] = self.engine.spectrum_lr();
+        let [waveform_left, waveform_right] = self.engine.waveform_lr();
         PlaybackSnapshot {
             position_s: status.position,
             duration_s: status.duration,
@@ -777,8 +830,15 @@ impl FfiEngine {
             volume: self.engine.volume(),
             level_left,
             level_right,
+            rms_left: meter.rms_left,
+            rms_right: meter.rms_right,
+            correlation: meter.correlation,
+            clip_left: meter.clip_left,
+            clip_right: meter.clip_right,
             spectrum_left: spectrum_left.to_vec(),
             spectrum_right: spectrum_right.to_vec(),
+            waveform_left: waveform_left.to_vec(),
+            waveform_right: waveform_right.to_vec(),
             src_sample_rate: status.src_sample_rate,
             src_channels: status.src_channels,
             src_bits: status.src_bits,
@@ -910,15 +970,13 @@ fn load_first_party(
 impl FfiEngine {
     /// 设备端验证：在设备上装载第一方插件并执行 init。
     ///
-    /// 覆盖四种形态：均衡器（EQ 槽位）、压缩器（COMP 槽位）、
-    /// 可视化（meter_read）、皮肤（theme）。任一失败在对应项 detail 记录，
-    /// 不中断其余项。
+    /// 覆盖三种形态：均衡器（EQ 槽位）、压缩器（COMP 槽位）、皮肤（theme）。
+    /// 任一失败在对应项 detail 记录，不中断其余项。
     pub fn plugin_smoke(&self, plugins_dir: String) -> PluginSmokeReport {
         let dir = std::path::PathBuf::from(plugins_dir);
         let specs = [
             ("equalizer", tuneux_pinx::EQ_ID.to_string(), "eq"),
             ("compressor", tuneux_pinx::COMP_ID.to_string(), "comp"),
-            ("可视化-能量条", tuneux_pinx::VIS_ID.to_string(), "vis"),
             (
                 "皮肤-深蓝",
                 format!("{}:深蓝", tuneux_pinx::SKIN_ID),
@@ -1216,7 +1274,7 @@ mod tests {
     /// 插件装载桌面验证：用仓内 `plugins/` 三件套跑四种形态。
     /// 需要真实音频设备（引擎槽位），默认 ignore。
     #[test]
-    #[ignore]
+    #[ignore = "需要真实音频设备与仓内插件三件套；CI 无声卡不运行"]
     fn plugin_smoke_desktop() {
         let engine = FfiEngine::new(0.5).expect("本机应有可用输出设备");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1235,7 +1293,7 @@ mod tests {
 
     /// 皮肤调色板桌面验证：仓内皮肤应能解析出颜色键。
     #[test]
-    #[ignore]
+    #[ignore = "需要真实音频设备与仓内插件三件套；CI 无声卡不运行"]
     fn skin_colors_desktop() {
         let engine = FfiEngine::new(0.5).expect("本机应有可用输出设备");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1256,7 +1314,7 @@ mod tests {
     /// 监听器收到 TrackFinished。需要真实音频输出设备，CI 无设备，
     /// 默认 ignore，本机用 `cargo test -p tuneux-ffilayerx -- --ignored` 跑。
     #[test]
-    #[ignore]
+    #[ignore = "需要真实音频输出设备；手动：cargo test -p tuneux-ffilayerx -- --ignored"]
     fn desktop_playback_roundtrip() {
         use std::io::Write;
 
@@ -1338,8 +1396,19 @@ mod tests {
         assert_eq!(snap.src_channels, Some(2));
         assert_eq!(snap.src_bits, Some(16));
         assert_eq!(snap.src_codec.as_deref(), Some("PCM"));
+        assert!(snap.rms_left.is_finite() && snap.rms_left >= 0.0);
+        assert!(snap.rms_right.is_finite() && snap.rms_right >= 0.0);
+        assert!(snap.correlation.is_finite() && (-1.0..=1.0).contains(&snap.correlation));
         assert_eq!(snap.spectrum_left.len(), N_BANDS);
         assert_eq!(snap.spectrum_right.len(), N_BANDS);
+        assert_eq!(
+            snap.waveform_left.len(),
+            tuneux_corex::spectrum::WAVEFORM_LEN
+        );
+        assert_eq!(
+            snap.waveform_right.len(),
+            tuneux_corex::spectrum::WAVEFORM_LEN
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1348,7 +1417,7 @@ mod tests {
     /// 本测试在桌面引擎上复现同样流程，判定是否为引擎级问题。
     /// 需要真实音频输出设备，默认 ignore。
     #[test]
-    #[ignore]
+    #[ignore = "需要真实音频输出设备；手动：cargo test -p tuneux-ffilayerx -- --ignored"]
     fn desktop_replay_roundtrip() {
         use std::io::Write;
 

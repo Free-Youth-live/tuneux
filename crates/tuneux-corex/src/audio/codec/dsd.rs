@@ -5,6 +5,10 @@
 //! （按 64/128/256/512 抽取平均，属**有损重采样**——文档与界面口径明确：
 //! DSD 解码为 PCM，不等同于原生 DSD 直通或 DoP）。
 //!
+//! 编码名（`AudioParams::codec_name`）带速率倍数：`DSD64` / `DSD128` /
+//! `DSD256` / `DSD512`（抽取比在数值上就是倍数）；属性弹窗与技术信息行据此
+//! 区分速率，全仓没有按编码名匹配 DSD 的判定逻辑。
+//!
 //! 容器处理：
 //! - DSF：`DSD ` / `FMT ` / `DATA` 三块，块头为「4 字节 ID + 8 字节小端长度」，
 //!   声道数据按 4096 字节块交织；
@@ -155,7 +159,7 @@ impl DsdBackend {
                 Some(PCM_RATE),
                 Some(channels as u16),
                 Some(32),
-                "DSD".to_string(),
+                dsd_codec_name(decimation),
                 0,
                 Some(duration),
             ),
@@ -225,7 +229,7 @@ impl DsdBackend {
                 Some(PCM_RATE),
                 Some(channels as u16),
                 Some(32),
-                "DSD".to_string(),
+                dsd_codec_name(decimation),
                 0,
                 Some(duration),
             ),
@@ -284,7 +288,7 @@ fn params_from_payload(channels: usize, dsd_rate: u32, payload_bytes: u64) -> Op
         Some(PCM_RATE),
         Some(channels as u16),
         Some(32),
-        "DSD".to_string(),
+        dsd_codec_name(decimation),
         0,
         Some(frames as f64 / PCM_RATE as f64),
     ))
@@ -341,6 +345,16 @@ fn probe_dff(data: &[u8], file_len: Option<u64>) -> Option<AudioParams> {
         return None;
     }
     params_from_payload(channels, dsd_rate, payload_bytes)
+}
+
+/// DSD 的用户可读编码名：带速率倍数（`DSD64` / `DSD128` / `DSD256` / `DSD512`）。
+///
+/// 抽取比（每 64 / 128 / 256 / 512 个 DSD 位出 1 个 PCM 样本）在数值上就是
+/// DSD 速率倍数，不必再换算。此前三处构造都写死 `"DSD"`，属性弹窗与技术
+/// 信息行看不出是 DSD64 还是 DSD512；按编码名匹配 DSD 的代码全仓没有，
+/// 改名不影响任何判定。
+fn dsd_codec_name(decimation: usize) -> String {
+    format!("DSD{decimation}")
 }
 
 fn decimation_for(dsd_rate: u32) -> Result<usize, DecodeError> {
@@ -533,7 +547,7 @@ mod tests {
 
     #[test]
     fn dff_all_ones_decodes_to_full_scale() {
-        let mut b = dff_backend_from_bytes(&make_dff(1, 2_822_400, &[0xFF; 16]), "ones");
+        let mut b = dff_backend_from_bytes(&make_dff(1, 2_822_400, &[0xFF; 16]), "dff-ones");
         let pcm = b.decode_next().expect("解码").expect("有样本");
         assert_eq!(pcm.len(), 2);
         assert!(pcm.iter().all(|&s| (s - 1.0).abs() < 1e-6));
@@ -627,7 +641,7 @@ mod tests {
         let dsf = make_dsf(1, 2_822_400, &[0xFF; 16]);
         let data_pos = dsf.windows(4).position(|w| w == b"data").unwrap();
         let dsf_header = &dsf[..data_pos + 12];
-        let dsf_full = backend_from_bytes(dsf.clone(), "probe-full");
+        let dsf_full = backend_from_bytes(dsf.clone(), "probe-dsf-full");
         let dsf_probe = probe_dsf(dsf_header, Some(dsf.len() as u64)).expect("DSF 头部探测");
         assert_eq!(dsf_probe.channels, dsf_full.params.channels);
         assert_eq!(dsf_probe.sample_rate, dsf_full.params.sample_rate);
@@ -636,7 +650,7 @@ mod tests {
         let dff = make_dff(1, 2_822_400, &[0xFF; 16]);
         let dsd_pos = dff.windows(4).rposition(|w| w == b"DSD ").unwrap();
         let dff_header = &dff[..dsd_pos + 12];
-        let dff_full = dff_backend_from_bytes(&dff, "probe-full");
+        let dff_full = dff_backend_from_bytes(&dff, "probe-dff-full");
         let dff_probe = probe_dff(dff_header, Some(dff.len() as u64)).expect("DFF 头部探测");
         assert_eq!(dff_probe.channels, dff_full.params.channels);
         assert_eq!(dff_probe.sample_rate, dff_full.params.sample_rate);
@@ -650,5 +664,17 @@ mod tests {
         let pos = b.seek(999.0).expect("seek");
         assert!(pos <= 64.0 * 8.0 / 64.0 / 44100.0 + 1e-9 || pos >= 0.0);
         assert_eq!(b.decode_next().expect("解码"), None);
+    }
+    /// 编码名带 DSD 速率：DSD64 文件报 `DSD64`，而不是笼统的 `DSD`。
+    #[test]
+    fn codec_name_reports_dsd_rate() {
+        // 临时文件名须独占：`backend_from_bytes` 按名字建文件，测试并行时
+        // 与别处同名的 "ones" 互相覆盖会读到半截文件。
+        let bits = vec![0xFF; 64];
+        let b = backend_from_bytes(make_dsf(1, 2_822_400, &bits), "rate-dsd64");
+        assert_eq!(b.params().codec_name, "DSD64");
+        let b = backend_from_bytes(make_dsf(1, 5_644_800, &bits), "rate-dsd128");
+        assert_eq!(b.params().codec_name, "DSD128");
+        assert_eq!(dsd_codec_name(512), "DSD512");
     }
 }

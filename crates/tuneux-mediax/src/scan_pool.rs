@@ -36,8 +36,8 @@ pub enum ScanEvent {
 
 /// 并行扫描池（walker + N 工人）。
 pub struct ScanPool {
-    /// 扫描请求发送端（UI → walker）。
-    req_tx: Sender<PathBuf>,
+    /// 扫描请求发送端（UI → walker；随消息携带 RAII 计数票据）。
+    req_tx: Sender<(PathBuf, PendingTicket)>,
     /// 事件接收端（工人 → UI；每项一批）。
     res_rx: Receiver<ScanEvent>,
     /// 在途扫描条目数（>0 = 扫描中）。
@@ -62,122 +62,28 @@ impl ScanPool {
 
     /// 创建指定工人数的扫描池；0 按 1 处理，确保任务可完成。
     pub fn with_workers(n_workers: usize) -> Self {
-        let (req_tx, req_rx) = unbounded::<PathBuf>();
-        let (work_tx, work_rx) = crossbeam_channel::bounded(64);
+        let (req_tx, req_rx) = unbounded::<(PathBuf, PendingTicket)>();
+        let (work_tx, work_rx) = crossbeam_channel::bounded::<(PathBuf, PendingTicket)>(64);
         let (res_tx, res_rx) = crossbeam_channel::bounded(64);
         let pending = Arc::new(AtomicUsize::new(0));
 
-        // —— walker：遍历目录树，按目录过滤同名整轨镜像后喂工人 ——
+        // —— 先启动标签工人：全部 spawn 失败时不启动 walker，避免无工人可消费却白白遍历 ——
         //
-        // pending 计数规则（防假完成 + 防永久泄漏）：
-        // · 根请求在 submit 时 +1（终态 pop 后归还）——覆盖排队期，防假完成；
-        // · 子目录 push 进 stack 时 +1（L-S3：否则「根只含子目录」
-        //   的树在目录列出完毕归还后 pending 瞬时归零 → 收尾判定提前触发）；
-        // · 文件 send 给工人时 +1（工人在处理完成后归还）；
-        // · 归还统一走 PendingGuard（Drop RAII，L-S4：工人 panic /
-        //   walker 崩溃 / send 失败均不会泄漏计数）。
-        {
-            let work_tx = work_tx.clone();
-            let pend = pending.clone();
-            let _ = std::thread::Builder::new()
-                .name("scan-walker".into())
-                .spawn(move || {
-                    while let Ok(root) = req_rx.recv() {
-                        // L-S6：符号链接环防护——按 canonicalize 规范化路径
-                        // 建 visited 集合；同一物理目录只遍历一次。
-                        // 用 metadata().is_dir()（跟随 symlink）判定目录，
-                        // 但入 visited 用 canonicalize 规范化后的路径。
-                        let mut visited: std::collections::HashSet<PathBuf> =
-                            std::collections::HashSet::new();
-                        let mut stack = vec![root];
-                        // 根请求在 submit 时已登记，pop 后由守卫归还。
-                        while let Some(dir) = stack.pop() {
-                            // RAII 守卫：无论这个目录的处理如何退出，
-                            // 计数都必然归还（L-S4）。
-                            let _guard = PendingGuard(&pend);
-                            if dir.is_file() {
-                                // 单文件根请求同样受播放来源准入约束，不能绕过
-                                // 目录遍历分支把封面、说明或校验文件交给标签工人。
-                                if !crate::m3u::is_playlist_source_path(&dir) {
-                                    continue;
-                                }
-                                pend.fetch_add(1, Ordering::Relaxed);
-                                let _ = work_tx.send(dir);
-                                continue;
-                            }
-                            // L-S6：符号链接环——canonicalize 后查 visited
-                            let canon = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
-                            if !visited.insert(canon) {
-                                continue; // 已遍历过的物理目录（环或重复链接）
-                            }
-                            let Ok(rd) = std::fs::read_dir(&dir) else {
-                                continue; // _guard Drop 时归还计数
-                            };
-                            let mut audios: Vec<PathBuf> = Vec::new();
-                            let mut cue_stems: Vec<String> = Vec::new();
-                            for e in rd.flatten() {
-                                let fp = e.path();
-                                if fp.is_dir() {
-                                    // L-S3：子目录 push 时即计数——不然
-                                    // 目录列出完归还后、下次 pop 前
-                                    // pending 瞬时归零（假完成）。
-                                    pend.fetch_add(1, Ordering::Relaxed);
-                                    stack.push(fp);
-                                    continue;
-                                }
-                                // 准入：只收音频 / .cue / .m3u（与 m3u::read_paths、
-                                // 各产品单文件入口同一判据）。此前除 .cue 外一律入队——
-                                // 专辑目录里的 .nfo / 封面图 / .txt 全被包成播放条目
-                                //（真实曲库实测：一张 34 轨专辑混入 nfo + jpg）。
-                                if !crate::m3u::is_playlist_source_path(&fp) {
-                                    continue; // 非播放来源：不入队、不计数
-                                }
-                                let ext = fp
-                                    .extension()
-                                    .and_then(|x| x.to_str())
-                                    .unwrap_or_default()
-                                    .to_ascii_lowercase();
-                                if ext == "cue" {
-                                    if let Some(st) = fp.file_stem().and_then(|x| x.to_str()) {
-                                        cue_stems.push(st.to_string());
-                                    }
-                                    pend.fetch_add(1, Ordering::Relaxed);
-                                    let _ = work_tx.send(fp);
-                                } else {
-                                    audios.push(fp);
-                                }
-                            }
-                            // 有同名 .cue 的整轨镜像跳过（防与分轨重复）
-                            for fp in audios {
-                                let shadowed =
-                                    fp.file_stem().and_then(|x| x.to_str()).is_some_and(|st| {
-                                        cue_stems.iter().any(|c| c.eq_ignore_ascii_case(st))
-                                    });
-                                if !shadowed {
-                                    pend.fetch_add(1, Ordering::Relaxed);
-                                    let _ = work_tx.send(fp);
-                                }
-                            }
-                            // _guard Drop：归还本目录的计数
-                        }
-                        // 根目录的计数在此归还（stack 空了 = 根的 _guard 已 Drop）
-                    }
-                });
-        }
-
-        // —— 标签工人：并行处理单个文件（标签读取 / CUE 展开） ——
+        // pending 计数规则（全程由 PendingTicket RAII 守恒，无手配 fetch_sub）：
+        // · 根请求在 submit 时获取票据随消息入 req_tx；
+        // · 子目录 push 进 stack 时获取票据随路径入栈；
+        // · 文件发往 work_tx 时获取票据随路径入队；
+        // · 无论 spawn 失败、send 失败、通道断开、提前退出还是 panic，
+        //   票据 Drop 时必然归还计数，不可能永久卡在「扫描中」。
+        let mut spawned_workers = 0usize;
         for wid in 0..n_workers.max(1) {
             let work_rx = work_rx.clone();
             let res_tx = res_tx.clone();
-            let pend = pending.clone();
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name(format!("scan-tag-{wid}"))
                 .spawn(move || {
-                    while let Ok(fp) = work_rx.recv() {
-                        // RAII 守卫：无论处理如何退出（含 panic），计数归还。
-                        let _guard = PendingGuard(&pend);
-                        // panic 隔离：单个坏文件崩溃不得杀死工人线程（否则 pending
-                        // 永不归还，全部工人死亡后界面永久「扫描中」）。
+                    while let Ok((fp, _ticket)) = work_rx.recv() {
+                        // panic 隔离：单个坏文件崩溃不得杀死工人线程。
                         let fp_error = fp.clone();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -209,7 +115,7 @@ impl ScanPool {
                                             },
                                         }
                                     } else {
-                                        let md = TrackMetadata::from_file(&fp);
+                                        let md = TrackMetadata::from_file_without_cover(&fp);
                                         ScanEvent::Items(vec![PlaylistItem {
                                             path: fp,
                                             album: md.album,
@@ -223,10 +129,111 @@ impl ScanPool {
                             path: fp_error,
                             message: "内部错误：处理文件时异常退出（已跳过该文件）".into(),
                         });
-                        let _ = res_tx.send(event);
-                        // _guard Drop：归还计数
+                        if res_tx.send(event).is_err() {
+                            break;
+                        }
                     }
-                });
+                })
+                .inspect_err(|error| eprintln!("scan-pool: worker spawn failed: {error}"))
+                .is_ok()
+            {
+                spawned_workers += 1;
+            }
+        }
+        drop(work_rx);
+        drop(res_tx);
+
+        // —— walker：仅在至少 1 名工人就绪时启动；spawn 失败时 req_rx 自动关闭 ——
+        if spawned_workers > 0 {
+            let pend = pending.clone();
+            let _ = std::thread::Builder::new()
+                .name("scan-walker".into())
+                .spawn(move || {
+                    while let Ok((root, root_ticket)) = req_rx.recv() {
+                        // 符号链接环防护：按 canonicalize 规范化路径建 visited 集合，
+                        // 同一物理目录只遍历一次。
+                        let mut visited: std::collections::HashSet<PathBuf> =
+                            std::collections::HashSet::new();
+                        let mut stack = vec![(root, root_ticket)];
+                        while let Some((dir, _dir_ticket)) = stack.pop() {
+                            if dir.is_file() {
+                                // 单文件根请求同样受播放来源准入约束，不能绕过
+                                // 目录遍历分支把封面、说明或校验文件交给标签工人。
+                                if !crate::m3u::is_playlist_source_path(&dir) {
+                                    continue;
+                                }
+                                let ticket = PendingTicket::acquire(&pend);
+                                if work_tx.send((dir, ticket)).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let canon = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
+                            if !visited.insert(canon) {
+                                continue;
+                            }
+                            let Ok(rd) = std::fs::read_dir(&dir) else {
+                                continue;
+                            };
+                            let mut audios: Vec<PathBuf> = Vec::new();
+                            let mut cue_stems: Vec<String> = Vec::new();
+                            let mut channel_closed = false;
+                            for e in rd.flatten() {
+                                let fp = e.path();
+                                if fp.is_dir() {
+                                    stack.push((fp, PendingTicket::acquire(&pend)));
+                                    continue;
+                                }
+                                // 准入：只收音频 / .cue / .m3u（与 m3u::read_paths、
+                                // 各产品单文件入口同一判据）。
+                                if !crate::m3u::is_playlist_source_path(&fp) {
+                                    continue;
+                                }
+                                let ext = fp
+                                    .extension()
+                                    .and_then(|x| x.to_str())
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                if ext == "cue" {
+                                    if let Some(st) = fp.file_stem().and_then(|x| x.to_str()) {
+                                        cue_stems.push(st.to_string());
+                                    }
+                                    let ticket = PendingTicket::acquire(&pend);
+                                    if work_tx.send((fp, ticket)).is_err() {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                } else {
+                                    audios.push(fp);
+                                }
+                            }
+                            if channel_closed {
+                                break;
+                            }
+                            // 有同名 .cue 的整轨镜像跳过（防与分轨重复）
+                            for fp in audios {
+                                let shadowed =
+                                    fp.file_stem().and_then(|x| x.to_str()).is_some_and(|st| {
+                                        cue_stems.iter().any(|c| c.eq_ignore_ascii_case(st))
+                                    });
+                                if !shadowed {
+                                    let ticket = PendingTicket::acquire(&pend);
+                                    if work_tx.send((fp, ticket)).is_err() {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if channel_closed {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .inspect_err(|error| eprintln!("scan-pool: walker spawn failed: {error}"));
+        } else {
+            drop(req_rx);
+            drop(work_tx);
         }
 
         Self {
@@ -238,10 +245,8 @@ impl ScanPool {
 
     /// 投递扫描请求（目录或文件路径）。
     pub fn submit(&self, path: PathBuf) {
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.req_tx.send(path).is_err() {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-        }
+        let ticket = PendingTicket::acquire(&self.pending);
+        let _ = self.req_tx.send((path, ticket));
     }
 
     /// 放弃当前全部扫描及未消费结果。旧工人可能在后台完成正在读取的文件，
@@ -281,7 +286,8 @@ fn load_m3u_items(path: &Path) -> Result<Vec<PlaylistItem>, String> {
             };
             items.extend(expanded);
         } else {
-            let md = TrackMetadata::from_file(&path);
+            // 扫描/导入路径只需专辑与轨号；封面由展示层按需加载，不在此全量解码。
+            let md = TrackMetadata::from_file_without_cover(&path);
             items.push(PlaylistItem {
                 path,
                 album: md.album,
@@ -293,11 +299,18 @@ fn load_m3u_items(path: &Path) -> Result<Vec<PlaylistItem>, String> {
     Ok(items)
 }
 
-/// pending 计数的 RAII 守卫：Drop 时自动归还（防工人 panic / walker
-/// 异常退出导致的计数永久泄漏——界面永久「扫描中」并压掉全部反馈）。
-struct PendingGuard<'a>(&'a AtomicUsize);
+/// pending 计数的 RAII 票据：构造时加 1、Drop 时归还。
+/// 随路径沿通道和栈传递，确保 spawn 失败、发送失败、通道关闭或 panic 均不泄漏计数。
+struct PendingTicket(Arc<AtomicUsize>);
 
-impl Drop for PendingGuard<'_> {
+impl PendingTicket {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for PendingTicket {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -341,7 +354,7 @@ mod tests {
                 ),
                 Some(_) => {}
                 None => {
-                    if pool.pending() == 0 {
+                    if pool.is_idle() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -381,7 +394,10 @@ mod tests {
         std::fs::write(&path, b"test").unwrap();
         let pool = ScanPool::with_workers(0);
         pool.submit(path.clone());
-        assert_eq!(pool.pending(), 1, "提交即登记，不能出现假完成");
+        assert!(
+            (1..=2).contains(&pool.pending()),
+            "根票据与工人票据允许短暂并存，不能出现假完成"
+        );
         match next_event(&pool) {
             ScanEvent::Items(items) => assert_eq!(items[0].path, path),
             _ => panic!("普通文件应产生条目"),
@@ -479,5 +495,20 @@ mod tests {
             _ => panic!("损坏的 CUE 应报告错误"),
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn disconnected_pool_releases_pending_immediately() {
+        let (req_tx, req_rx) = unbounded::<(PathBuf, PendingTicket)>();
+        let (_res_tx, res_rx) = crossbeam_channel::bounded(64);
+        drop(req_rx);
+        let pool = ScanPool {
+            req_tx,
+            res_rx,
+            pending: Arc::new(AtomicUsize::new(0)),
+        };
+        pool.submit(PathBuf::from("/nonexistent/dir"));
+        assert_eq!(pool.pending(), 0, "通道断开时提交不得泄漏 pending");
+        assert!(pool.is_idle());
     }
 }

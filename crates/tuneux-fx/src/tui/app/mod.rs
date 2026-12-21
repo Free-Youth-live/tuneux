@@ -16,8 +16,10 @@
 //! - [`search`]：搜索与过滤（含 SearchTarget 枚举）
 
 pub mod cue;
+pub mod file_picker;
 pub mod media;
 pub mod menu;
+pub mod menu_dialog;
 pub mod mouse;
 pub mod playback;
 pub mod search;
@@ -73,6 +75,18 @@ pub struct App {
     pub engine: Option<audio::Engine>,
     /// 文件浏览器（左侧面板）。
     pub browser: FsBrowser,
+    /// 添加文件/文件夹弹窗；None 表示未打开。
+    pub file_picker: Option<tuneux_commonx::file_picker::FilePicker>,
+    /// 本次选择确认后是否替换当前列表并播放。
+    pub file_picker_replace: bool,
+    /// 最近记录/播放列表管理弹窗。
+    pub menu_dialog: Option<menu_dialog::MenuDialog>,
+    /// 管理弹窗列表命中矩形。
+    pub menu_dialog_list_rect: std::cell::Cell<ratatui::layout::Rect>,
+    /// 弹窗是否正在编辑路径。
+    pub file_picker_path_edit: bool,
+    /// 弹窗列表命中矩形（渲染层每帧写入）。
+    pub file_picker_list_rect: std::cell::Cell<ratatui::layout::Rect>,
     /// 目录异步载入通道：后台线程读目录后发回 (代次, 目录, 结果)。
     pub dir_load_tx:
         crossbeam_channel::Sender<(u64, PathBuf, Result<Vec<crate::fs_browser::Entry>, String>)>,
@@ -90,6 +104,8 @@ pub struct App {
     pub playlist: Playlist,
     /// 播放列表持久化状态（退出/定时落盘，下次启动恢复）。
     pub playlist_state: PlaylistState,
+    /// 当前列表明确加入过的来源文件夹。
+    pub playlist_sources: Vec<PathBuf>,
     /// i18n 查询器：请求语言表（`locales/<lang>.txt`）+ zh 内置兜底。
     pub i18n: tuneux_commonx::I18n,
     /// ReplayGain 增益缓存：path → 整曲增益（dB）。首次播放无缓存（增益 1.0），
@@ -99,7 +115,7 @@ pub struct App {
     pub focus: playlist::Panel,
     /// 左侧面板状态（`b` 浏览器 / `c` 封面，二者互斥；隐藏时列表占满）。
     pub left_panel: LeftPanel,
-    /// 频谱显示模式（`v` 键切换：关 → 半屏 → 全屏 → 示波器 → 插件面板 → 关）。
+    /// 频谱显示模式（`v` 键切换：关 → 半屏 → 全屏 → 示波器 → 插件面板 → 指针表 → 关）。
     pub spectrum_mode: SpectrumMode,
     /// 播放介质风格（`m` 键循环 / 菜单选择：无 → 4 磁带 → 4 黑胶 → 无）。
     /// 只作用于声音（corex DSP 修饰），不改变界面布局。
@@ -137,9 +153,11 @@ pub struct App {
     last_click: Option<(std::time::Instant, u16, u16)>,
     /// 封面浏览：当前可视格数（渲染时写入，按键层据此让选中滚入可视窗）。
     pub cover_browser_visible: usize,
-    /// 封面网格缩略图缓存：(路径, 目标宽, 目标高) → RGBA 缩略图（None=无封面/解码失败）。
-    /// 封面浏览按需解码一次，避免每帧重复 from_file + 解码 + 缩放。
-    pub cover_thumb_cache: std::collections::HashMap<(PathBuf, u32, u32), Option<image::RgbaImage>>,
+    /// 封面浏览：当前可视列数（渲染时写入，按键层据此做左右移动与按行翻页）。
+    pub cover_browser_cols: usize,
+    /// 封面墙缩略图缓存 + 后台池（三产品共用，口径统一在 mediax）。
+    /// 渲染只读已就绪的缓存；未命中时由 `thumb` 提交后台请求并先返回 None。
+    pub cover_thumbs: tuneux_mediax::CoverThumbStore,
     /// 连续播放失败计数：列表全损坏时避免自动跳曲无限循环（达到阈值即停止）。
     pub consecutive_failures: u32,
     /// 当前正在播放（或已加载）的文件路径。
@@ -152,6 +170,9 @@ pub struct App {
     pub metadata_pool: tuneux_mediax::metadata_pool::MetadataPool,
     /// 已提交、尚未回填的路径，防止同一文件在结果到达前重复排队。
     pub metadata_pending: std::collections::HashSet<PathBuf>,
+    /// 元数据缓存的使用序（队尾 = 最近使用）：LRU 上限维护，超限逐出队头
+    /// （最久未用），但绝不逐出正在播放的曲目。
+    pub metadata_order: std::collections::VecDeque<PathBuf>,
     /// 搜索模式：true 时输入框收字符、键全被吃，不再走全局快捷键。
     pub search_mode: bool,
     /// 搜索关键词（空 = 不过滤）。
@@ -181,13 +202,15 @@ pub struct App {
     pub last_error: Option<String>,
     /// 错误产生时刻（用于到期清除）。
     pub last_error_at: Option<Instant>,
-    /// 渲染帧计数（每帧 +1）：供电平/频谱的乱码字符随帧变化。
-    pub frame_tick: u64,
+    /// 频谱字符的 100ms 时间槽，与重绘次数无关。
+    pub spectrum_tick: u64,
     /// 频谱峰值保持状态机（频段维度，0.0-1.0），用于"峰值保持白帽"：
     /// 绿柱实时跟随能量，白帽从峰值缓慢下落。用 RefCell 内部可变，便于渲染侧持 `&App` 更新。
     pub spectrum_peaks: std::cell::RefCell<audio::spectrum::SpectrumPeakHold>,
     /// 指针表针物理（L/R 双针；渲染侧 RefCell 借用更新——与频谱峰帽同口径）。
     pub gauge_needles: std::cell::RefCell<[tuneux_commonx::gauge::NeedlePhys; 2]>,
+    /// 鼠标单击列表行后保持当前滚动位置，防止双击第二次点击落到偏移后的行。
+    pub keep_scroll_after_click: bool,
     /// "关于"弹窗是否可见（`?` 键切换，任意键关闭）。
     pub about_visible: bool,
     /// 快捷键一览弹窗（内容从菜单静态表生成；任意键关闭）。
@@ -237,15 +260,27 @@ pub struct App {
     /// 清空确认的发起时刻：与提示同寿命（5 秒过期），防止"提示已消失、
     /// 几分钟后随手按 x 仍无提示清空"。
     pub pending_clear_at: Option<Instant>,
+    /// 删除播放列表的两次确认布防时刻（第一次执行「删除播放列表」时记下，
+    /// 5 秒内再次执行才真删；切换 / 新建 / 复制 / 重命名列表时取消）。
+    pub pending_delete_playlist_at: Option<Instant>,
     /// 书签跳转 CUE 分轨的瞬时偏移（秒，相对分轨头）：`jump_bookmark` 设置，
     /// `play_and_update_current` 的 CUE 分支消费（用后即清）；平时为 `None`。
     pub pending_cue_offset: Option<f64>,
+    /// 替换打开尚未产出有效条目时保留的原队列快照。
+    open_rollback: Option<OpenRollback>,
+}
+
+struct OpenRollback {
+    playlist: crate::playlist::Playlist,
+    sources: Vec<PathBuf>,
+    current_path: Option<PathBuf>,
+    current_metadata: Option<tuneux_mediax::metadata::TrackMetadata>,
 }
 
 /// 官方（第一方）插件签名公钥（Ed25519，32 字节）：宿主内置的信任根。
 ///
-/// 随二进制分发、运行时不可替换；用它验证随包分发的全部 11 份 .sig
-///（均衡器 / 压缩器 / 皮肤 7 / 可视化 2）——验签命中 → Trusted，无 .sig /
+/// 随二进制分发、运行时不可替换；用它验证随包分发的全部 9 组 .sig
+///（均衡器 / 压缩器 / 皮肤 7）——v3 验签命中 → Trusted，无 .sig /
 /// 验签失败 → Unsigned（降级）。
 /// 对应私钥只存仓库外本地文件，绝不入库、绝不写进二进制。
 const OFFICIAL_PUBKEY: [u8; 32] = [
@@ -321,11 +356,11 @@ fn keycode_to_action<'a>(
 /// 日志失败不阻断插件加载（核查日志是卫生措施，非功能门槛）。
 ///
 /// `log_id` 必须**逐插件唯一**，且与插件的**签名 id 无关**：
-/// - 签名 id 参与 `id ‖ wasm 字节` 的验签消息，改动会让既有 `.sig` 全部失配，
+/// - 签名 id 参与 v3 域分离与长度前缀消息，改动会让既有 `.sig` 全部失配，
 ///   所以皮肤 / 可视化这类"一个 id 带多个插件"的族不能靠改签名 id 来区分；
 /// - 而核查日志是按 id 做子串匹配判首见的（`plugin={id} `），同一 id 下的
 ///   第 2 个及以后的插件恒被判"已见过"，first_seen 语义失真。
-///   故此处传日志键（如 `tuneux-vis:可视化-能量条`），签名侧仍用族 id。
+///   故此处传日志键（如 `tuneux-vis:可视化-自定义`），签名侧仍用族 id。
 fn record_plugin_load(
     log_id: &str,
     tristate: tuneux_pinx::Tristate,
@@ -352,7 +387,7 @@ fn record_plugin_load(
 /// 能力也拿不到）。返回 (已装载插件, 实际授予的能力集)，授予集供调用方
 /// 写核查日志。init 由调用方按各自语义触发（效果器携槽位号，皮肤固定 0）。
 fn load_first_party_core(
-    engine: &audio::Engine,
+    engine: Option<&audio::Engine>,
     name: &str,
     id: &str,
     allowed: Option<&[tuneux_pinx::Capability]>,
@@ -380,7 +415,13 @@ fn load_first_party_core(
         .filter(|c| allowed.contains(c))
         .copied()
         .collect();
-    let host = tuneux_pinx::WasmHost::new(100_000, 4, engine.eq_slots(), engine.compressor_slots());
+    let eq_slots = engine.map(|e| e.eq_slots()).unwrap_or_else(|| {
+        std::array::from_fn(|_| std::sync::Arc::new(tuneux_corex::EqParams::new()))
+    });
+    let comp_slots = engine.map(|e| e.compressor_slots()).unwrap_or_else(|| {
+        std::array::from_fn(|_| std::sync::Arc::new(tuneux_corex::CompressorParams::new()))
+    });
+    let host = tuneux_pinx::WasmHost::new(100_000, 4, eq_slots, comp_slots);
     // 第一方插件：官方公钥验签（Trusted 才加载），申请集 = manifest 声明。
     let trust = tuneux_pinx::TrustList::from_parts(vec![OFFICIAL_PUBKEY]);
     // 第一方插件必须验签为 Trusted：用 load_enforced 把「不静默降级」变成
@@ -412,7 +453,7 @@ fn load_first_party_plugin(
     id: &str,
     alloc: impl FnOnce(&audio::Engine) -> Option<u32>,
 ) -> Option<(u32, tuneux_pinx::LoadedPlugin, Vec<tuneux_pinx::Capability>)> {
-    let (mut plugin, granted) = load_first_party_core(engine, name, id, None)?;
+    let (mut plugin, granted) = load_first_party_core(Some(engine), name, id, None)?;
     // 分配槽位（v2 动态多槽位）；插件 init 携带 slot id 写参数。
     let slot = alloc(engine)?;
     if plugin.call_init(slot).is_err() {
@@ -494,9 +535,12 @@ fn load_visual_plugins(engine: &audio::Engine) -> Vec<LoadedVisual> {
     names.sort();
     let mut out = Vec::new();
     for file_stem in names {
-        let Some((mut plugin, granted)) =
-            load_first_party_core(engine, &file_stem, tuneux_pinx::VIS_ID, Some(&allowed))
-        else {
+        let Some((mut plugin, granted)) = load_first_party_core(
+            Some(engine),
+            &file_stem,
+            tuneux_pinx::VIS_ID,
+            Some(&allowed),
+        ) else {
             continue;
         };
         if plugin.call_init(0).is_err() {
@@ -520,7 +564,7 @@ fn load_visual_plugins(engine: &audio::Engine) -> Vec<LoadedVisual> {
 /// 防御，与效果器插件的「清单声明即授予」口径不同）。任一文件缺失 /
 /// 验签非 Trusted / 解析失败 → 跳过该份；成功装载并 init 后记录，不阻断启动。
 /// 清单按双端共享主题顺序排序；无皮肤文件时选择器只剩内置藏青。
-fn load_skin_palettes(engine: &audio::Engine) -> Vec<LoadedSkin> {
+fn load_skin_palettes(engine: Option<&audio::Engine>) -> Vec<LoadedSkin> {
     let allowed = [tuneux_pinx::Capability::Theme];
     let dir = config::plugins_dir();
     // 收集「皮肤-*.wasm」文件名（排序保证清单顺序稳定）。
@@ -663,6 +707,17 @@ impl App {
         // 启动即下发介质风格，避免配置与声音不一致（介质纯声音修饰、无画面）。
         // 一并下发 ReplayGain 开关（默认关）。
         if let Some(e) = &engine {
+            let log_path = tuneux_commonx::portable_path("tuneux-fx.log", "tuneux-fx");
+            let _ = e.enable_diagnostic_log(&log_path);
+            e.diagnostic_log(
+                "startup",
+                &format!(
+                    "version={} os={} arch={}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            );
             e.set_medium(medium);
             e.set_replay_gain_enabled(config.replay_gain);
         }
@@ -687,18 +742,44 @@ impl App {
         // 加载全部第一方皮肤插件（能力 theme）：plugins/ 下「皮肤-*」前缀扫描。
         // 加载全部第一方可视化面板插件（能力 meter_read）：「可视化-*」前缀扫描。
         let visual_plugins = engine.as_ref().map(load_visual_plugins).unwrap_or_default();
-        let skins = engine.as_ref().map(load_skin_palettes).unwrap_or_default();
+        // 皮肤只供色，不依赖音频设备；无引擎时仍按相同官方验签链装载。
+        let skins = load_skin_palettes(engine.as_ref());
         // 内置藏青位于共享顺序第 5 项，其余皮肤按同一顺序排列。
         // 旧配置里的 Norton 蓝 / 午夜蓝 已在 config 加载时迁移为「深蓝」。
         let skin_sel = skin_index_by_name(&skins, &config.skin);
         let skin = skin_by_index(&skins, skin_sel).map(|skin| skin.palette);
         // 恢复播放列表持久化状态（独立文件）。
         let (mut playlist_state, playlist_status) = config::load_playlist_state_with_status();
-        // 加载期清洗：历史上经单文件入口混入的非音频条目（封面图 / .nfo 等）
-        // 就地剔除，避免 5 秒持久化把脏条目继续落盘（与 max 同口径）。
-        playlist_state
-            .items
-            .retain(|item| tuneux_mediax::m3u::is_playlist_item_path(&item.path));
+        let legacy_shuffle_mode = match config.shuffle_mode.as_str() {
+            "off" | "" if config.shuffle => tuneux_mediax::ShuffleMode::Tracks,
+            name => tuneux_mediax::ShuffleMode::parse(name),
+        };
+        if playlist_state.lists.is_empty() {
+            playlist_state.lists.push(tuneux_mediax::SavedList {
+                name: "默认".to_string(),
+                items: std::mem::take(&mut playlist_state.items),
+                current: playlist_state.current.take(),
+                current_cue: playlist_state.current_cue.take(),
+                shuffle: legacy_shuffle_mode.is_on(),
+                shuffle_mode: legacy_shuffle_mode.as_str().to_string(),
+                scoped_random: String::new(),
+                source_dirs: Vec::new(),
+            });
+            playlist_state.active = 0;
+        }
+        playlist_state.active = playlist_state
+            .active
+            .min(playlist_state.lists.len().saturating_sub(1));
+        for list in &mut playlist_state.lists {
+            list.items
+                .retain(|item| tuneux_mediax::m3u::is_playlist_item_path(&item.path));
+        }
+        let active_list = playlist_state
+            .lists
+            .get(playlist_state.active)
+            .cloned()
+            .unwrap_or_default();
+        let playlist_sources = active_list.source_dirs.clone();
         // 文件损坏：走 UI 通道提示（此处已在 raw 模式，eprintln 会弄脏备用屏）；
         // 备份与停写锁已在加载函数内完成，本次会话不会覆写原文件。
         // 文案构造用 commonx 统一口径（备份成败两分支，含单元测试）。
@@ -709,14 +790,7 @@ impl App {
         );
 
         let mut playlist = Playlist::new();
-        let shuffle_mode = match config.shuffle_mode.as_str() {
-            // 旧配置只有 `shuffle = true` 时 `shuffle_mode` 反序列化为空串，
-            // 必须一并视作 off 才能命中迁移；此前只匹配 "off"，旧随机设置
-            // 被静默丢弃。
-            "off" | "" if config.shuffle => tuneux_mediax::ShuffleMode::Tracks,
-            name => tuneux_mediax::ShuffleMode::parse(name),
-        };
-        playlist.set_shuffle_mode(shuffle_mode);
+        playlist.set_shuffle_mode(active_list.shuffle_mode());
         playlist.set_view(config.playlist_view);
 
         // 恢复条目立即显示；标签由后台池流式回填，启动不逐曲同步读盘。
@@ -724,7 +798,7 @@ impl App {
         let metadata_cache = HashMap::new();
         let metadata_pool = tuneux_mediax::metadata_pool::MetadataPool::new();
         let mut metadata_pending = std::collections::HashSet::new();
-        for item in &playlist_state.items {
+        for item in &active_list.items {
             if !item.path.exists() {
                 continue;
             }
@@ -736,8 +810,8 @@ impl App {
 
         // 自动选中上次播放的歌曲（高亮落在它上，用户按 Enter 才播放）。
         // CUE 优先按 path+分轨号定位，找不到再退回仅 path。
-        if let Some(current_path) = &playlist_state.current {
-            let cue_want = playlist_state.current_cue;
+        if let Some(current_path) = &active_list.current {
+            let cue_want = active_list.current_cue;
             let exact = playlist.items().iter().position(|it| {
                 &it.path == current_path && it.cue.as_ref().map(|c| c.index) == cue_want
             });
@@ -746,6 +820,7 @@ impl App {
                 .iter()
                 .position(|it| &it.path == current_path);
             if let Some(index) = exact.or(fallback) {
+                playlist.set_current(index);
                 playlist.set_selected(index);
             }
         }
@@ -781,6 +856,12 @@ impl App {
             visual_text: String::new(),
             engine,
             browser: FsBrowser::open(&initial, fs_browser::browser_config()),
+            file_picker: None,
+            file_picker_replace: false,
+            menu_dialog: None,
+            menu_dialog_list_rect: std::cell::Cell::new(ratatui::layout::Rect::default()),
+            file_picker_path_edit: false,
+            file_picker_list_rect: std::cell::Cell::new(ratatui::layout::Rect::default()),
             dir_load_tx,
             dir_load_rx,
             dir_load_gen: 0,
@@ -789,6 +870,7 @@ impl App {
             search_load_gen: 0,
             playlist,
             playlist_state,
+            playlist_sources,
             i18n,
             replay_gain_cache,
             // 浏览器可见时启动焦点落在浏览器（与 toggle_browser_panel 打开时
@@ -816,13 +898,15 @@ impl App {
             playlist_list_rect: std::cell::Cell::new(ratatui::layout::Rect::default()),
             last_click: None,
             cover_browser_visible: 0,
-            cover_thumb_cache: std::collections::HashMap::new(),
+            cover_browser_cols: 1,
+            cover_thumbs: tuneux_mediax::CoverThumbStore::new(),
             consecutive_failures: 0,
             current_path: None,
             current_metadata: None,
             metadata_cache,
             metadata_pool,
             metadata_pending,
+            metadata_order: std::collections::VecDeque::new(),
             search_mode: false,
             search_query: String::new(),
             search_target: SearchTarget::Playlist,
@@ -838,12 +922,13 @@ impl App {
             menu_sub_item: 0,
             last_error: startup_error,
             last_error_at: startup_error_at,
-            frame_tick: 0,
+            spectrum_tick: 0,
             spectrum_peaks: std::cell::RefCell::new(audio::spectrum::SpectrumPeakHold::default()),
             gauge_needles: std::cell::RefCell::new([
                 tuneux_commonx::gauge::NeedlePhys::default(),
                 tuneux_commonx::gauge::NeedlePhys::default(),
             ]),
+            keep_scroll_after_click: false,
             about_visible: false,
             shortcuts_visible: false,
             bookmark_popup: false,
@@ -866,8 +951,22 @@ impl App {
             comp_slot: comp_slot.unwrap_or(0),
             pending_clear: false,
             pending_clear_at: None,
+            pending_delete_playlist_at: None,
             pending_cue_offset: None,
+            open_rollback: None,
         }
+    }
+
+    /// 当前是否处于文本输入态（搜索 / 命令 / 路径编辑 / 重命名弹窗）：
+    /// 文本输入态下字母 `j`/`k` 不应作为长按导航重复键放行。
+    pub fn is_text_input_active(&self) -> bool {
+        self.search_mode
+            || self.command_mode
+            || self.file_picker_path_edit
+            || self
+                .menu_dialog
+                .as_ref()
+                .is_some_and(|d| d.kind == self::menu_dialog::MenuDialogKind::RenamePlaylist)
     }
 
     /// 把当前播放列表与当前曲目写回持久化状态（退出/定时调用）。
@@ -881,9 +980,32 @@ impl App {
             .and_then(|i| self.playlist.items().get(i))
             .and_then(|it| it.cue.as_ref())
             .map(|c| c.index);
-        // 增益缓存同步回持久化状态（随播放状态文件落盘）。修剪规则：
-        // 保留当前列表曲目；不在列表但文件仍在磁盘的也保留（测量代价高，
-        // 重新加入无需重测）；文件已不存在的清掉，防无界增长。
+        let active = self
+            .playlist_state
+            .active
+            .min(self.playlist_state.lists.len().saturating_sub(1));
+        let name = self
+            .playlist_state
+            .lists
+            .get(active)
+            .map(|list| list.name.clone())
+            .unwrap_or_else(|| "默认".to_string());
+        let saved = tuneux_mediax::SavedList {
+            name,
+            items: self.playlist.items().to_vec(),
+            current: self.current_path.clone(),
+            current_cue: self.playlist_state.current_cue,
+            shuffle: self.playlist.is_shuffle(),
+            shuffle_mode: self.playlist.shuffle_mode().as_str().to_string(),
+            scoped_random: String::new(),
+            source_dirs: self.playlist_sources.clone(),
+        };
+        if let Some(slot) = self.playlist_state.lists.get_mut(active) {
+            *slot = saved;
+        } else {
+            self.playlist_state.lists.push(saved);
+        }
+        self.playlist_state.active = active;
         self.replay_gain_cache
             .retain(|k, _| self.playlist.items().iter().any(|it| it.path == *k) || k.exists());
         self.playlist_state.replay_gain = self.replay_gain_cache.clone();
@@ -1023,9 +1145,29 @@ impl App {
     /// 基础层键位与 tuneux 一致；面板开合（b/c/v/l）、搜索（/）、
     /// 关于（?）、清空二次确认（x x）承 tuneux。扩展层为菜单栏与命令模式。
     pub fn handle_key(&mut self, key: KeyEvent, config: &mut Config) -> bool {
-        // Ctrl+C 退出（最优先，唯一被响应的带修饰字符键）。
+        // Ctrl+C 退出（最优先；退出与 M3U 保留组合键均先于弹窗和自定义映射）。
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
+        }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.save_playlist_m3u();
+            return true;
+        }
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let path = self.browser.cwd().join("playlist.m3u");
+            self.load_playlist_m3u(&path, config);
+            return true;
+        }
+        // Ctrl+Y：检查并移除失效路径（Y = 移除；与基础版同键，菜单项另在「文件」）。
+        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.remove_missing_paths(config);
+            return true;
+        }
+        if self.file_picker.is_some() {
+            return self.handle_file_picker_key(key, config);
+        }
+        if self.menu_dialog.is_some() {
+            return self.handle_menu_dialog_key(key, config);
         }
 
         // —— 关于弹窗（最优先：任意键关闭并吃掉，避免误触发其它操作）——
@@ -1320,7 +1462,7 @@ impl App {
                 self.volume_down();
                 return true;
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('a') if self.left_panel == LeftPanel::Browser => {
                 self.add_current_browser_to_playlist(config);
                 return true;
             }
@@ -1533,8 +1675,14 @@ impl App {
         config.left_panel = self.left_panel;
     }
 
-    /// 封面浏览模式按键：Up/Down/j/k 移动、Enter 播放、PageUp/PageDown 翻页；
-    /// 其余键（含 c 切换、n/p 切曲、Left/Right seek、l 歌词）返回 false 走全局，避免冲突。
+    /// 封面浏览模式按键：方向键 / j k 在网格内移动、Enter 播放、
+    /// PageUp/PageDown 按行翻页；其余键（含 c 切换、n/p 切曲、h/l、g 等）
+    /// 返回 false 走全局。
+    ///
+    /// 左右**方向键**在网格内移动光标——封面墙是二维网格，没有左右键
+    /// 就只能逐行上下、无法选中同一行里的其他专辑（封面只有 3 行高时
+    /// 每行仅一两张，问题不明显；放大到 30 列后每行 3 张，必须能左右）。
+    /// 代价是封面浏览态下 ←/→ 不再是 seek；`h` / `l` 不占用（`l` 是歌词）。
     fn handle_cover_browser_key(&mut self, key: KeyEvent, config: &mut Config) -> bool {
         let albums = self.cover_browser_albums();
         let count = albums.len();
@@ -1542,15 +1690,23 @@ impl App {
             // 空列表无可导航：不吞键，让 c 仍能关闭封面面板。
             return false;
         }
+        // 网格导航口径统一在 tuneux_mediax::CoverGrid（三产品共用）：
+        // 左右**方向键**在本行内移动（`h`/`l` 不占用，`l` 是歌词开关）、
+        // 上下按行；翻页按行；scroll 是起始行而不是起始格。
+        let grid = tuneux_mediax::CoverGrid::new(
+            self.cover_browser_cols,
+            self.cover_browser_visible,
+            count,
+        );
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.cover_browser_sel = self.cover_browser_sel.saturating_sub(1);
-                self.cover_browser_scroll_into_view(count);
+                self.cover_browser_sel = grid.up(self.cover_browser_sel)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.cover_browser_sel = (self.cover_browser_sel + 1).min(count - 1);
-                self.cover_browser_scroll_into_view(count);
+                self.cover_browser_sel = grid.down(self.cover_browser_sel);
             }
+            KeyCode::Left => self.cover_browser_sel = grid.left(self.cover_browser_sel),
+            KeyCode::Right => self.cover_browser_sel = grid.right(self.cover_browser_sel),
             KeyCode::Enter => {
                 if let Some((_, path)) = albums.get(self.cover_browser_sel) {
                     let path = path.clone();
@@ -1561,38 +1717,30 @@ impl App {
                 }
             }
             KeyCode::PageDown => {
-                let step = self.cover_browser_visible.max(1);
-                self.cover_browser_scroll = (self.cover_browser_scroll + step).min(count - 1);
-                self.cover_browser_sel = self.cover_browser_scroll;
+                let (scroll, sel) = grid.page_down(self.cover_browser_scroll);
+                self.cover_browser_scroll = scroll;
+                self.cover_browser_sel = sel;
             }
             KeyCode::PageUp => {
-                let step = self.cover_browser_visible.max(1);
-                self.cover_browser_scroll = self.cover_browser_scroll.saturating_sub(step);
-                self.cover_browser_sel = self.cover_browser_scroll;
+                let (scroll, sel) = grid.page_up(self.cover_browser_scroll);
+                self.cover_browser_scroll = scroll;
+                self.cover_browser_sel = sel;
             }
             _ => return false,
         }
+        // 选中项滚入可视窗（按行）。
+        self.cover_browser_scroll =
+            grid.scroll_into_view(self.cover_browser_sel, self.cover_browser_scroll);
         true
     }
 
-    /// 让选中项滚入可视窗：选中在 scroll 之前则回退 scroll，超出窗口末尾则前推 scroll。
-    fn cover_browser_scroll_into_view(&mut self, count: usize) {
-        let visible = self.cover_browser_visible.max(1);
-        if self.cover_browser_sel < self.cover_browser_scroll {
-            self.cover_browser_scroll = self.cover_browser_sel;
-        }
-        if self.cover_browser_sel >= self.cover_browser_scroll + visible {
-            self.cover_browser_scroll = self.cover_browser_sel + 1 - visible;
-        }
-        self.cover_browser_scroll = self.cover_browser_scroll.min(count - 1);
-    }
     /// l：切换歌词（显示/隐藏），可与频谱共存。
     fn toggle_lyrics_panel(&mut self, config: &mut Config) {
         self.lyrics_mode = self.lyrics_mode.next();
         config.lyrics_mode = self.lyrics_mode;
     }
 
-    /// v：循环频谱模式（关 → 半屏 → 全屏 → 示波器 → 插件面板 → 关）。
+    /// v：循环频谱模式（关 → 半屏 → 全屏 → 示波器 → 插件面板 → 指针表 → 关）。
     fn toggle_spectrum_panel(&mut self, config: &mut Config) {
         self.spectrum_mode = self.spectrum_mode.next();
         config.spectrum_mode = self.spectrum_mode;
@@ -1901,9 +2049,44 @@ impl App {
             // 退出：键盘路径已被 handle_menu_key 拦截；此处服务鼠标路径。
             MenuAction::Quit => self.quit_requested = true,
             // —— 文件 ——
+            MenuAction::AddFiles => {
+                self.open_file_picker(tuneux_commonx::file_picker::FilePickerMode::Files, false)
+            }
+            MenuAction::AddFolder => {
+                self.open_file_picker(tuneux_commonx::file_picker::FilePickerMode::Folder, false)
+            }
+            MenuAction::OpenFiles => {
+                self.open_file_picker(tuneux_commonx::file_picker::FilePickerMode::Files, true)
+            }
+            MenuAction::OpenFolder => {
+                self.open_file_picker(tuneux_commonx::file_picker::FilePickerMode::Folder, true)
+            }
+            MenuAction::RecentFiles => {
+                self.open_menu_dialog(self::menu_dialog::MenuDialogKind::RecentFiles, "")
+            }
+            MenuAction::RecentFolders => {
+                self.open_menu_dialog(self::menu_dialog::MenuDialogKind::RecentFolders, "")
+            }
+            MenuAction::RecentPlaylists => {
+                self.open_menu_dialog(self::menu_dialog::MenuDialogKind::RecentPlaylists, "")
+            }
+            MenuAction::NewPlaylist => self.new_playlist(config),
+            MenuAction::RenamePlaylist => {
+                let name = self
+                    .playlist_state
+                    .lists
+                    .get(self.playlist_state.active)
+                    .map(|list| list.name.clone())
+                    .unwrap_or_else(|| "默认".to_string());
+                self.open_menu_dialog(self::menu_dialog::MenuDialogKind::RenamePlaylist, name);
+            }
+            MenuAction::DuplicatePlaylist => self.duplicate_playlist(),
+            MenuAction::DeletePlaylist => self.delete_playlist(config),
+            MenuAction::RescanPlaylist => self.rescan_playlist_sources(),
+            MenuAction::RemoveMissing => self.remove_missing_paths(config),
             MenuAction::AddBrowserDir => {
                 let dir = self.browser.cwd().to_path_buf();
-                self.add_dir_async(dir);
+                self.add_dir_async(dir, config);
             }
             MenuAction::AddBrowserSelection => self.add_current_browser_to_playlist(config),
             MenuAction::SavePlaylist => self.save_playlist_m3u(),
@@ -2535,7 +2718,7 @@ impl App {
                 // 异步递归加入：目录遍历、CUE 展开、逐文件元数据探测全在
                 // 后台线程（重活不卡 UI），结果由主循环合入。
                 let path = path.clone();
-                self.add_dir_async(path);
+                self.add_dir_async(path, config);
             }
         }
     }
@@ -2543,7 +2726,11 @@ impl App {
     /// 异步递归收集目录并构建播放列表条目（`a` 键加目录用）：
     /// 共享扫描池后台完成目录遍历、CUE 展开与逐文件元数据探测
     /// （重活全在后台），结果由主循环逐帧排空合入。大目录加入不卡 UI。
-    fn add_dir_async(&mut self, dir: PathBuf) {
+    fn add_dir_async(&mut self, dir: PathBuf, config: &mut Config) {
+        self.remember_recent_folder(&dir, config);
+        if !self.playlist_sources.contains(&dir) {
+            self.playlist_sources.push(dir.clone());
+        }
         // 共享扫描池：submit 即返回，结果由主循环逐帧排空
         let msg = format!("{}：{}", self.i18n.t("msg.scan_dir"), dir.display());
         self.scan_pool.submit(dir);
@@ -2574,6 +2761,11 @@ impl App {
 
     /// 把一批文件路径加入播放列表（整轨 + 同名 .cue 展开分轨，其余按普通文件）。
     fn add_files_to_playlist(&mut self, paths: &[std::path::PathBuf], config: &mut Config) {
+        for path in paths {
+            if tuneux_mediax::m3u::is_playlist_source_path(path) {
+                self.remember_recent_file(path, config);
+            }
+        }
         let mut items: Vec<playlist::PlaylistItem> = Vec::new();
         let mut skipped_total = 0usize;
         for p in paths {
@@ -2605,27 +2797,11 @@ impl App {
         }
     }
 
-    /// 收集封面浏览的专辑列表：去重的 (专辑名, 代表曲目路径)。
-    ///
-    /// 代表曲目 = 该专辑在播放列表中的第一首（用于取封面 + Enter 播放）。
+    /// 封面浏览的专辑列表：去重的 (专辑名, 代表曲目路径)。
+    /// 去重口径统一在 `tuneux_mediax::cover_album_list`（三产品共用）。
     pub(crate) fn cover_browser_albums(&self) -> Vec<(String, std::path::PathBuf)> {
-        // 去重键 = 专辑名 + 父目录：同名不同专辑（如多张 "Greatest Hits"）
-        // 不误合并；同目录同名仍归并。用 HashSet 使去重 O(n)——原为 O(n²)
-        // 线性扫描，大列表下每帧/每键各调用一次会卡顿。
-        let mut seen: std::collections::HashSet<(String, Option<std::path::PathBuf>)> =
-            std::collections::HashSet::new();
-        let mut albums: Vec<(String, std::path::PathBuf)> = Vec::new();
-        for item in self.playlist.items() {
-            let album = item
-                .album
-                .clone()
-                .unwrap_or_else(|| self.i18n.t("msg.bm_unknown_album").into_owned().to_string());
-            let dir = item.path.parent().map(|p| p.to_path_buf());
-            if seen.insert((album.clone(), dir)) {
-                albums.push((album, item.path.clone()));
-            }
-        }
-        albums
+        let unknown = self.i18n.t("msg.bm_unknown_album").into_owned().to_string();
+        tuneux_mediax::cover_album_list(self.playlist.items(), &unknown)
     }
     /// 保存当前播放列表为 m3u（每个唯一整轨文件路径一行）。返回写入的曲目数。
     fn save_m3u(&self, path: &std::path::Path) -> Result<usize, String> {
@@ -2643,6 +2819,7 @@ impl App {
     /// 从 m3u 加载路径加入播放列表。返回实际加入的条目数
     ///（去重开启时可能小于路径数——提示按实际加入数显示）。
     fn load_m3u(&mut self, path: &std::path::Path, config: &mut Config) -> Result<usize, String> {
+        self.remember_recent_file(path, config);
         let resolved = tuneux_mediax::m3u::read_paths(path)?;
         let before = self.playlist.len();
         self.add_files_to_playlist(&resolved, config);
@@ -2978,6 +3155,7 @@ impl App {
     /// 清空播放列表（含停止播放、清空曲目元数据与歌词/封面）。
     fn clear_playlist(&mut self) {
         self.scan_pool.reset();
+        self.playlist_sources.clear();
         if let Some(engine) = &self.engine {
             engine.send(audio::AudioCmd::Stop);
         }
@@ -2995,7 +3173,7 @@ impl App {
         self.cover_cache = None;
         self.cover_thumb = None;
         self.cover_failed_path = None;
-        self.cover_thumb_cache.clear();
+        self.cover_thumbs.clear();
     }
 }
 
@@ -3102,7 +3280,7 @@ mod tests {
     }
 
     /// 校验某个第一方插件：官方公钥验签 committed 的 .sig 必须匹配
-    /// committed 的 manifest 原文与 .wasm（v2 签名口径 id‖manifest‖wasm）。
+    /// committed 的 manifest 原文与 .wasm（v3 域分离与长度前缀口径）。
     /// 防止「wasm 改动后忘记重新签名」导致插件在用户处被静默降级/加载失败。
     fn assert_officially_signed(name: &str, id: &str) {
         let base = format!("{}/../../plugins/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -3110,15 +3288,10 @@ mod tests {
         let sig_bytes = std::fs::read(format!("{base}.sig")).expect("读取 .sig 失败");
         let manifest = std::fs::read(format!("{base}.manifest")).unwrap_or_default();
         let sig: [u8; 64] = sig_bytes.try_into().expect(".sig 应为 64 字节");
-
-        // v2 签名格式：id ‖ manifest ‖ wasm。
-        let mut message = Vec::with_capacity(id.len() + manifest.len() + wasm.len());
-        message.extend_from_slice(id.as_bytes());
-        message.extend_from_slice(&manifest);
-        message.extend_from_slice(&wasm);
+        let message = tuneux_pinx::signed_message(id, &manifest, &wasm);
         assert!(
             tuneux_pinx::verify_signature(&OFFICIAL_PUBKEY, &message, &sig),
-            "{name} 的 .sig 与 .wasm/.manifest 不匹配（v2 格式）"
+            "{name} 的 .sig 与 .wasm/.manifest 不匹配（v3 格式）"
         );
     }
 
@@ -3140,9 +3313,6 @@ mod tests {
                 &tuneux_pinx::ids::skin_id_for_stem(&format!("皮肤-{name}")),
             );
         }
-        for name in ["能量条", "频谱瀑布"] {
-            assert_officially_signed(&format!("可视化-{name}"), tuneux_pinx::VIS_ID);
-        }
     }
 
     #[test]
@@ -3158,10 +3328,7 @@ mod tests {
             Ok(Some(id.as_str()))
         );
         let wrong_id = tuneux_pinx::ids::skin_id_for_stem("皮肤-深蓝");
-        let mut message = Vec::new();
-        message.extend_from_slice(wrong_id.as_bytes());
-        message.extend_from_slice(&manifest);
-        message.extend_from_slice(&wasm);
+        let message = tuneux_pinx::signed_message(&wrong_id, &manifest, &wasm);
         assert!(
             !tuneux_pinx::verify_signature(&OFFICIAL_PUBKEY, &message, &sig),
             "改名复用其它皮肤 id 必须验签失败"
@@ -3218,6 +3385,17 @@ mod tests {
                 .expect("皮肤文本应为 UTF-8");
             assert_eq!(text, wat_theme_text(name), "{name} 的 WAT/WASM 不一致");
             let pal = crate::tui::theme::Palette::from_skin(text).expect("皮肤应可解析");
+            if name == "深蓝" {
+                let yellow = Some(ratatui::style::Color::Rgb(0xff, 0xff, 0x55));
+                assert_eq!(pal.band_low, yellow);
+                assert_eq!(pal.band_mid, yellow);
+                assert_eq!(pal.band_high, yellow);
+                assert_eq!(
+                    pal.bar_fg,
+                    Some(ratatui::style::Color::Rgb(0x55, 0xff, 0xff)),
+                    "深蓝主频谱柱仍保持亮青色"
+                );
+            }
             if name == "暗彩" {
                 assert_eq!(pal.bg, Some(ratatui::style::Color::Rgb(0x9c, 0xa4, 0x94)));
                 assert_eq!(
@@ -3230,18 +3408,30 @@ mod tests {
         }
     }
 
-    /// 槽位全占满（alloc 必失败）时 Esc 仍必须能关面板——
-    /// 修复前 alloc None 提前吞掉含 Esc 在内的全部按键，面板关不掉。
+    /// 无引擎时 Esc 仍必须能关面板，不能因 alloc 失败吞键。
     #[test]
-    fn filter_panel_esc_closes_even_without_free_slot() {
+    fn filter_panel_esc_closes_without_engine() {
         let config = crate::config::Config::default();
         let mut app = App::new_without_audio(&config);
         app.filter_visible = true;
-        if let Some(e) = &app.engine {
-            for p in e.filter_slots() {
-                p.set_enabled(true); // 占满 4 槽：alloc 必失败
-            }
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.handle_filter_key(esc));
+        assert!(!app.filter_visible, "无引擎时 Esc 也必须能关面板");
+    }
+
+    /// 真实设备上另测槽位全满；Windows 无稳定设备时按既有口径忽略。
+    #[test]
+    #[cfg_attr(windows, ignore = "requires a real audio device")]
+    fn filter_panel_esc_closes_when_slots_full() {
+        let config = crate::config::Config::default();
+        let mut app = App::new(&config);
+        let Some(engine) = app.engine.as_ref() else {
+            return;
+        };
+        for params in engine.filter_slots() {
+            params.set_enabled(true);
         }
+        app.filter_visible = true;
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.handle_filter_key(esc));
         assert!(!app.filter_visible, "无空闲槽时 Esc 也必须能关面板");
@@ -3294,6 +3484,56 @@ mod tests {
         assert!(!app.search_mode, "浏览器焦点按 / 不应进入搜索");
         app.open_search_for_focus();
         assert!(!app.search_mode, "菜单搜索入口同样不应进入搜索");
+    }
+
+    /// 封面墙网格导航（fx 同款）：放大到 30 列后左右方向键在行内换格、
+    /// 上下按行移动、左右到行首行尾不换行、翻页按行滚动。
+    #[test]
+    fn cover_browser_grid_navigation_moves_within_rows() {
+        let config = crate::config::Config::default();
+        let mut app = App::new_without_audio(&config);
+        for i in 0..7usize {
+            app.playlist.add(playlist::PlaylistItem {
+                path: std::path::PathBuf::from(format!("/music/a{i}/01.mp3")),
+                album: Some(format!("A{i}")),
+                track_number: None,
+                cue: None,
+            });
+        }
+        app.left_panel = LeftPanel::CoverBrowser;
+        app.cover_browser_cols = 3;
+        app.cover_browser_visible = 9;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // 行内右移：0 → 1 → 2，到行尾不再动。
+        assert!(app.handle_key(key(KeyCode::Right), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 1);
+        assert!(app.handle_key(key(KeyCode::Right), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 2);
+        assert!(app.handle_key(key(KeyCode::Right), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 2, "行尾右移不应换行");
+        // 行首左移不动。
+        for expected in [1usize, 0, 0] {
+            assert!(app.handle_key(key(KeyCode::Left), &mut crate::config::Config::default()));
+            assert_eq!(app.cover_browser_sel, expected);
+        }
+        // 上下按行：0 → 3 → 4（行内右移）→ 下行超末位钳到 6。
+        assert!(app.handle_key(key(KeyCode::Down), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 3);
+        assert!(app.handle_key(key(KeyCode::Right), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 4);
+        assert!(app.handle_key(key(KeyCode::Down), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_sel, 6);
+        // 翻页按行：可见 3 行，共 3 行 → 末行起始 scroll=2，选页首 6。
+        assert!(app.handle_key(
+            key(KeyCode::PageDown),
+            &mut crate::config::Config::default()
+        ));
+        assert_eq!(app.cover_browser_scroll, 2);
+        assert_eq!(app.cover_browser_sel, 6);
+        assert!(app.handle_key(key(KeyCode::PageUp), &mut crate::config::Config::default()));
+        assert_eq!(app.cover_browser_scroll, 0);
+        assert_eq!(app.cover_browser_sel, 0);
     }
 
     /// 手动点播恢复失败计数；自动跳曲不得借播放流程清零计数。

@@ -16,6 +16,14 @@ pub(crate) mod engine;
 pub use codec::decoder::{
     open_backend_source, probe_sample_rate_source, AudioParams, KNOWN_AUDIO_EXTS,
 };
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use codec::decoder::{DecodeError, DecoderBackend};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use codec::ffmpeg::{
+    register_android_ffmpeg_factory, register_android_ffmpeg_metadata_factory,
+    register_mobile_ffmpeg_factory, register_mobile_ffmpeg_metadata_factory, AndroidFfmpegFactory,
+    AndroidFfmpegMetadataFactory, MobileFfmpegFactory, MobileFfmpegMetadataFactory,
+};
 pub use codec::probe::{probe_metadata, probe_metadata_source, ProbeTags};
 pub use codec::source::{MediaSource, ReadSeek};
 pub use engine::compressor::{
@@ -27,6 +35,7 @@ pub use engine::equalizer::{
     EqParams, EQ_BANDS, EQ_FREQS, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_SLOTS,
 };
 pub use engine::filter::{FilterParams, FILTER_SLOTS};
+pub use engine::meter::MeterSnapshot;
 pub use engine::output::{
     OutputBackend, OutputCallback, OutputCallbackFactory, OutputConfig, OutputDevice,
     OutputSampleFormat, OutputStream,

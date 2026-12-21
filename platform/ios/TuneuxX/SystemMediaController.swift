@@ -22,6 +22,7 @@ final class SystemMediaController {
     private var lastUpdate = Date.distantPast
     private var artworkPath: String?
     private var artwork: MPMediaItemArtwork?
+    private var artworkGeneration = 0
 
     func configure() {
         guard !configured else { return }
@@ -52,10 +53,21 @@ final class SystemMediaController {
         if artworkPath != audioPath {
             artworkPath = audioPath
             artwork = nil
-            if let audioPath,
-               let cover = probeCover(path: audioPath),
-               let image = UIImage(data: Data(cover.bytes)) {
-                artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            artworkGeneration += 1
+            let ticket = artworkGeneration
+            if let audioPath {
+                let url = URL(fileURLWithPath: audioPath)
+                // 封面读取与解码移到后台线程；只允许最近一次曲目的结果回填。
+                Task.detached(priority: .utility) { [weak self] in
+                    let image = resolveCoverImage(for: url, album: album)
+                    await MainActor.run {
+                        guard let self, self.artworkGeneration == ticket, self.artworkPath == audioPath else { return }
+                        if let image {
+                            self.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] = self.artwork
+                        }
+                    }
+                }
             }
         }
         var info: [String: Any] = [

@@ -1,8 +1,7 @@
 //! # UI 模型（index-pure UI 状态与动作集）
 //!
-//! UiAction 为冻结的语义全集（fx 将来做 GUI 化移植时共用口径）；
-//! 当前唯一使用方是 tuneux-max。模型不引用 mediax/corex 类型
-//! （index-pure 约束）：播放列表行用索引、路径用不透明 ID。
+//! UiAction 为冻结的语义全集（供未来 GUI 移植使用）；当前产品尚未接线。
+//! 模型不引用 mediax/corex 类型（index-pure 约束）：播放列表行用索引、路径用不透明 ID。
 //! 产品薄壳负责「索引 ↔ 数据」的映射与引擎命令的执行。
 //!
 //! # 冻结分母（60）
@@ -233,8 +232,7 @@ impl UiModel {
     pub fn apply(&mut self, action: &UiAction) {
         use UiAction::*;
         match action {
-            // 面板开合类动作（ToggleBrowser/Cover/Lyrics/Spectrum/Eq）由
-            // 产品侧处理（max = dock 树装卸），模型层不再持有面板状态
+            // 面板开合类动作在当前预留模型中不持有状态；未来接入产品时由宿主视图管理。
 
             // 焦点循环
             CycleFocus => {

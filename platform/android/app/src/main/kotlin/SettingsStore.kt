@@ -14,6 +14,8 @@ object SettingsStore {
     private const val KEY_COLOR_MODE = "color_mode"
     private const val KEY_BAR_STYLE = "bar_style"
     private const val KEY_DRAW_MODE = "draw_mode"
+    private const val KEY_VU_FACE = "vu_face"
+    private const val KEY_METER_REFERENCE_DB = "meter_reference_db"
     private const val KEY_ORDER = "play_order"
     private const val KEY_SHUFFLE = "shuffle"
     private const val KEY_REPEAT = "repeat"
@@ -28,12 +30,19 @@ object SettingsStore {
 
     /// 深浅色模式：dark（默认，对齐桌面深色终端观感）/ light / system。
     fun colorMode(context: Context) = prefs(context).getString(KEY_COLOR_MODE, "dark") ?: "dark"
-    fun barStyle(context: Context) = prefs(context).getString(KEY_BAR_STYLE, "matrix") ?: "matrix"
+    fun barStyle(context: Context) = (prefs(context).getString(KEY_BAR_STYLE, "matrix") ?: "matrix")
+        .takeIf { it in setOf("matrix", "blocks", "ascii", "hanzi") } ?: "matrix"
     fun drawMode(context: Context) = prefs(context).getString(KEY_DRAW_MODE, "char") ?: "char"
+    fun vuFace(context: Context) = (prefs(context).getString(KEY_VU_FACE, "auto") ?: "auto")
+        .takeIf { it in setOf("auto", "warm", "precision", "amber") } ?: "auto"
+    fun meterReferenceDb(context: Context): Int =
+        prefs(context).getInt(KEY_METER_REFERENCE_DB, -18).takeIf { it == -18 || it == -20 } ?: -18
 
     val colorModeFlow = MutableStateFlow("dark")
     val barStyleFlow = MutableStateFlow("matrix")
     val drawModeFlow = MutableStateFlow("char")
+    val vuFaceFlow = MutableStateFlow("auto")
+    val meterReferenceDbFlow = MutableStateFlow(-18)
 
     fun setColorMode(context: Context, mode: String) {
         prefs(context).edit().putString(KEY_COLOR_MODE, mode).apply()
@@ -41,7 +50,7 @@ object SettingsStore {
     }
 
     fun setBarStyle(context: Context, style: String) {
-        require(style in setOf("matrix", "blocks", "ascii"))
+        require(style in setOf("matrix", "blocks", "ascii", "hanzi"))
         prefs(context).edit().putString(KEY_BAR_STYLE, style).apply()
         barStyleFlow.value = style
     }
@@ -50,6 +59,18 @@ object SettingsStore {
         require(mode in setOf("char", "solid"))
         prefs(context).edit().putString(KEY_DRAW_MODE, mode).apply()
         drawModeFlow.value = mode
+    }
+
+    fun setVuFace(context: Context, face: String) {
+        require(face in setOf("auto", "warm", "precision", "amber"))
+        prefs(context).edit().putString(KEY_VU_FACE, face).apply()
+        vuFaceFlow.value = face
+    }
+
+    fun setMeterReferenceDb(context: Context, referenceDb: Int) {
+        require(referenceDb == -18 || referenceDb == -20)
+        prefs(context).edit().putInt(KEY_METER_REFERENCE_DB, referenceDb).apply()
+        meterReferenceDbFlow.value = referenceDb
     }
 
     private fun legacyOrder(context: Context) = prefs(context).getString(KEY_ORDER, "list") ?: "list"
@@ -92,5 +113,6 @@ object SettingsStore {
         EngineHolder.setMedium(medium(context))
         EngineHolder.shuffleEnabled = shuffle(context)
         EngineHolder.repeatMode = repeat(context)
+        EffectsStore.applyToEngine(context)
     }
 }

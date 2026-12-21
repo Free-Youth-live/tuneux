@@ -26,58 +26,20 @@ impl App {
     }
 
     /// 当前 search_query 下的过滤显示序。
+    ///
+    /// 匹配范围与大小写口径在 mediax `filter_order`（两端与 max 同一份）；这里只
+    /// 提供元数据缓存里的标题 / 艺人。
     pub fn filter_playlist(&self) -> Vec<usize> {
-        let order = self.playlist.display_order();
-        if self.search_query.is_empty() {
-            return order;
-        }
-        let q = self.search_query.to_lowercase();
-        order
-            .into_iter()
-            .filter(|&orig_idx| {
-                let item = &self.playlist.items()[orig_idx];
-                if item.path.to_string_lossy().to_lowercase().contains(&q) {
-                    return true;
-                }
-                if item
-                    .album
-                    .as_deref()
-                    .is_some_and(|a| a.to_lowercase().contains(&q))
-                {
-                    return true;
-                }
-                // CUE 分轨：匹配 .cue 的标题/表演者（否则搜分轨名零命中）。
-                if let Some(cue) = &item.cue {
-                    if cue.title.to_lowercase().contains(&q) {
-                        return true;
-                    }
-                    if cue
-                        .performer
-                        .as_deref()
-                        .is_some_and(|p| p.to_lowercase().contains(&q))
-                    {
-                        return true;
-                    }
-                }
-                if let Some(md) = self.metadata_cache.get(&item.path) {
-                    if md
-                        .title
-                        .as_deref()
-                        .is_some_and(|t| t.to_lowercase().contains(&q))
-                    {
-                        return true;
-                    }
-                    if md
-                        .artist
-                        .as_deref()
-                        .is_some_and(|a| a.to_lowercase().contains(&q))
-                    {
-                        return true;
-                    }
-                }
-                false
-            })
-            .collect()
+        tuneux_mediax::playlist_view::filter_order(
+            self.playlist.items(),
+            self.playlist.display_order(),
+            &self.search_query,
+            |item| {
+                self.metadata_cache
+                    .get(&item.path)
+                    .map(|md| (md.title.clone(), md.artist.clone()))
+            },
+        )
     }
 
     /// 渲染播放列表用的显示行（考虑视图、折叠、搜索）。
@@ -103,6 +65,11 @@ impl App {
         self.playlist.ensure_visible_in_rows(rows, visible);
     }
 
+    /// 调整播放列表滚动，使选中项尽量保持在可视窗口中间。
+    pub fn center_playlist_selected(&mut self, rows: &[playlist::PlaylistRow], visible: usize) {
+        self.playlist.center_selected_in_rows(rows, visible);
+    }
+
     /// 搜索关键字变化后，让当前搜索目标面板刷新过滤结果并跳到首个匹配项。
     pub fn jump_selected_to_filter_first(&mut self) {
         let filter = self.filter_playlist();
@@ -112,30 +79,15 @@ impl App {
         }
     }
 
-    /// 在过滤结果内上下移动选中项（delta>0 下移，delta<0 上移）。
+    /// 在过滤结果内上下移动选中（delta 正负定方向，越界停住不动）。
     fn move_selection_in_filter(&mut self, delta: i64) {
         let filter = self.filter_playlist();
-        if filter.is_empty() {
-            return;
-        }
-        let cur_pos = self
-            .playlist
-            .selected_track()
-            .and_then(|s| filter.iter().position(|&i| i == s));
-        let new_pos = match cur_pos {
-            Some(p) if delta > 0 && p + 1 < filter.len() => Some(p + 1),
-            Some(p) if delta < 0 && p > 0 => Some(p - 1),
-            Some(p) => Some(p),
-            None => {
-                if delta > 0 {
-                    Some(0)
-                } else {
-                    Some(filter.len() - 1)
-                }
-            }
-        };
-        if let Some(p) = new_pos {
-            self.playlist.set_selected(filter[p]);
+        if let Some(index) = tuneux_mediax::playlist_view::step_in_filter(
+            &filter,
+            self.playlist.selected_track(),
+            delta,
+        ) {
+            self.playlist.set_selected(index);
         }
     }
 

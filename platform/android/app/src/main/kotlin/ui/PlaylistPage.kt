@@ -55,6 +55,26 @@ fun PlaylistPage(
     var dragOffset by androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var confirmClear by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
 
+    fun toast(text: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    val importedTemplate = tr("已导入 %d 首", "Imported %d tracks")
+    val noValidM3u = tr("M3U 中没有有效路径", "No valid tracks in M3U")
+    val exportedM3u = tr("M3U 已导出", "M3U exported")
+    val exportFailedM3u = tr("M3U 导出失败", "Failed to export M3U")
+    val importM3u = rememberM3uImportLauncher(
+        onImported = { count ->
+            selection = setOf()
+            toast(importedTemplate.format(count))
+        },
+        onFailed = { toast(noValidM3u) },
+    )
+    val exportM3u = rememberM3uExportLauncher(
+        playlist = playlist,
+        onDone = { ok, error -> toast(if (ok) exportedM3u else (error ?: exportFailedM3u)) },
+    )
     androidx.compose.runtime.LaunchedEffect(currentPath, playlist.size) {
         val index = playlist.indexOf(currentPath)
         if (index >= 0) listState.animateScrollToItem(index)
@@ -63,13 +83,25 @@ fun PlaylistPage(
     Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
         Text(tr("播放队列", "Play queue"), style = MaterialTheme.typography.titleLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onOpenTree) { Text(tr("导入", "Import")) }
+            Button(onClick = onOpenTree) { Text(tr("导入目录", "Import folder")) }
             Button(onClick = {
-                PlaylistStore.save(
+                importM3u.launch(arrayOf("audio/x-mpegurl", "application/x-mpegurl", "text/plain"))
+            }) { Text(tr("导入 M3U", "Import M3U")) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { exportM3u.launch("tuneux-playlist.m3u") },
+                enabled = playlist.isNotEmpty(),
+            ) { Text(tr("导出 M3U", "Export M3U")) }
+            val snapshotSaved = tr("快照已保存", "Snapshot saved")
+            val snapshotFailed = tr("快照保存失败", "Snapshot save failed")
+            Button(onClick = {
+                val saved = PlaylistStore.saveExplicit(
                     context,
-                    PlaylistState(playlist, currentPath, EngineHolder.snapshot.value?.positionS ?: 0.0),
+                    PlaylistState(playlist, currentPath, EngineHolder.savedPosition()),
                 )
-            }) { Text(tr("保存", "Save")) }
+                toast(if (saved) snapshotSaved else snapshotFailed)
+            }) { Text(tr("保存快照", "Save snapshot")) }
             Button(onClick = { confirmClear = true }) { Text(tr("清空", "Clear")) }
         }
         if (confirmClear) {

@@ -41,9 +41,11 @@ use self::playback_medium::PlaybackMedium;
 
 // —— engine 子模块（DSP / 分析 / 线程）——
 pub mod compressor;
+pub(crate) mod diagnostic;
 pub(crate) mod engine_thread;
 pub mod equalizer;
 pub mod filter;
+pub mod meter;
 pub(crate) mod output;
 pub mod playback_medium;
 pub(crate) mod resample;
@@ -283,6 +285,8 @@ pub(super) struct SharedState {
     /// 音频回调每 ~10ms 累计窗口内最大绝对值后写入。
     /// 主线程读出来画电平表（或指针表）。AtomicU32 避免 f32 原子操作缺失。
     level_lr: [AtomicU32; 2],
+    /// 300ms 滑窗 RMS、立体声相关性与样本削波计数。
+    meter: meter::MeterAtomics,
     /// 实时左右声道频谱（每通道 N_BANDS 个频段，dB 归一化 0.0-1.0）。
     /// 音频回调每 ~10ms 对窗口内样本做 FFT，按对数分布的频段取聚合
     /// 能量后写入。主线程读出来画频谱条。
@@ -332,6 +336,13 @@ pub(super) struct SharedState {
     /// 压缩器槽位池：同均衡器。
     comp_slots: [std::sync::Arc<self::compressor::CompressorParams>; self::compressor::COMP_SLOTS],
     comp_slot_used: [AtomicBool; self::compressor::COMP_SLOTS],
+    /// 新曲首批样本待确认标志；装载/定位时置位，解码线程消费。
+    first_samples_pending: AtomicBool,
+    /// 回调欠载次数与缺失帧数，仅累计，不在回调写日志。
+    underrun_events: AtomicU64,
+    underrun_frames: AtomicU64,
+    /// 控制线程与解码线程共用的诊断日志；实时回调不访问。
+    diagnostic: diagnostic::DiagnosticLogger,
 }
 
 impl Default for SharedState {
@@ -350,6 +361,7 @@ impl Default for SharedState {
             flush_ack: AtomicBool::new(true),
             at_eof: AtomicBool::new(false),
             level_lr: [AtomicU32::new(0), AtomicU32::new(0)],
+            meter: meter::MeterAtomics::new(),
             spectrum_lr: [
                 core::array::from_fn(|_| AtomicU32::new(0)),
                 core::array::from_fn(|_| AtomicU32::new(0)),
@@ -377,16 +389,45 @@ impl Default for SharedState {
                 std::sync::Arc::new(self::compressor::CompressorParams::default())
             }),
             comp_slot_used: std::array::from_fn(|_| AtomicBool::new(false)),
+            first_samples_pending: AtomicBool::new(false),
+            underrun_events: AtomicU64::new(0),
+            underrun_frames: AtomicU64::new(0),
+            diagnostic: diagnostic::DiagnosticLogger::default(),
         }
     }
 }
 
 impl SharedState {
+    pub(super) fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic.enabled()
+    }
+
+    pub(super) fn diagnostic_log(&self, event: &str, detail: &str) {
+        self.diagnostic.log(event, detail);
+    }
+
+    pub(super) fn take_first_samples_pending(&self) -> bool {
+        self.first_samples_pending.swap(false, Ordering::Relaxed)
+    }
+
+    pub(super) fn note_underrun(&self, frames: u64) {
+        self.underrun_events.fetch_add(1, Ordering::Relaxed);
+        self.underrun_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_underrun_stats(&self) -> (u64, u64) {
+        (
+            self.underrun_events.swap(0, Ordering::Relaxed),
+            self.underrun_frames.swap(0, Ordering::Relaxed),
+        )
+    }
+
     /// 设置进度基准（Play/Seek 时调用），同时清零帧计数。
     pub(super) fn reset_position(&self, base_secs: f64) {
         self.position_base
             .store(base_secs.to_bits(), Ordering::Relaxed);
         self.frames_played.store(0, Ordering::Relaxed);
+        self.first_samples_pending.store(true, Ordering::Relaxed);
     }
     /// 累加已播放帧数（音频回调调用）。
     pub(super) fn add_frames(&self, frames: u64) {
@@ -537,6 +578,18 @@ impl SharedState {
             f32::from_bits(self.level_lr[1].load(Ordering::Relaxed)),
         )
     }
+    /// 写入 300ms RMS、相关性和本块样本削波计数。
+    pub(super) fn set_metering(&self, left: f32, right: f32, correlation: f32, clips: (u64, u64)) {
+        self.meter.write(left, right, correlation, clips);
+    }
+    /// 换曲或 seek 时清空计量窗口与削波计数。
+    pub(super) fn reset_metering(&self) {
+        self.meter.reset();
+    }
+    /// 读取当前计量快照。主线程调用。
+    pub(super) fn metering(&self) -> meter::MeterSnapshot {
+        self.meter.read()
+    }
     /// 写入左右声道频谱（N_BANDS 个频段，dB 归一化 0.0-1.0）。
     /// 频谱在音频回调里每 10ms 算一次后调用（解码线程不涉频谱）。
     pub(super) fn set_spectrum_lr(&self, l: &[f32], r: &[f32]) {
@@ -574,6 +627,7 @@ impl SharedState {
     /// 解码线程静默记录（运行期不 eprintln!，避免弄脏 raw-mode 屏幕），
     /// UI 能向用户显示"刚才跳过了什么"。
     pub(super) fn set_last_error(&self, msg: String) {
+        self.diagnostic_log("playback_error", &msg);
         if let Ok(mut g) = self.last_error.lock() {
             *g = Some(msg);
         }
@@ -805,10 +859,26 @@ impl Engine {
     /// 发送失败（音频线程已退出）不再静默：写入 last_error 供上层感知
     /// 「命令未送达」——引擎异常遇退出时，UI 能显示原因而非无声无息。
     pub fn send(&self, cmd: AudioCmd) {
+        if self.state.diagnostic_enabled() {
+            self.state
+                .diagnostic_log("command_enqueue", &format!("{cmd:?}"));
+        }
         if self.cmd_tx.send(cmd).is_err() {
             self.state
                 .set_last_error("音频线程已退出，命令未送达".to_string());
         }
+    }
+
+    /// 启用本地滚动诊断日志；失败不影响已有播放状态。
+    pub fn enable_diagnostic_log(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.state.diagnostic.configure(path)?;
+        self.diagnostic_log("log_enabled", &path.display().to_string());
+        Ok(())
+    }
+
+    /// 记录产品层操作或平台生命周期事件。
+    pub fn diagnostic_log(&self, event: &str, detail: &str) {
+        self.state.diagnostic_log(event, detail);
     }
 
     /// 写入一个输入校验或平台边界错误，不发起播放动作。
@@ -911,6 +981,10 @@ impl Engine {
     /// 供界面绘制电平表 / 指针表使用。未播放时为 (0.0, 0.0)。
     pub fn level_lr(&self) -> (f32, f32) {
         self.state.level_lr()
+    }
+    /// 300ms 滑窗 RMS、立体声相关性与累计样本削波计数。
+    pub fn metering(&self) -> meter::MeterSnapshot {
+        self.state.metering()
     }
     /// 左右声道实时频谱（dB 归一化 0.0-1.0，每通道 N_BANDS 段）。
     /// 供 TUI 绘制频谱条使用。未播放时全 0。

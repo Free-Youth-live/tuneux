@@ -24,7 +24,7 @@
 # 跨平台：本脚本只做通用流程；平台差异经环境变量注入——
 #   FFMPEG_CC           C 编译器（默认 cc；交叉时如 "zig cc"）
 #   FFMPEG_CROSS_OPTS   附加 configure 参数（如 --arch=aarch64 --target-os=linux
-#                       或 --arch=x86_64 --target-os=darwin）
+#                       或 macos-15-intel 原生腿的 --disable-asm）
 #   FFMPEG_STRIP        strip 工具（默认 strip；交叉时按平台指定）
 #   FFMPEG_EXTRA_CFLAGS 附加 CFLAGS（交叉 sysroot 等）
 #
@@ -68,6 +68,7 @@ done
 # 非空校验：OUT 为空会让第 4 步的 rm -rf "$OUT/ffmpeg" 退化到根路径。
 [ -n "$OUT" ] || { echo "❌ --out 不得为空"; exit 1; }
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 CC_BIN="${FFMPEG_CC:-cc}"
 STRIP_BIN="${FFMPEG_STRIP:-strip}"
@@ -110,6 +111,9 @@ if ! ( cd "$BUILD" && "$SRC/configure" \
     ${FFMPEG_CROSS_OPTS:-} \
     ${FFMPEG_EXTRA_CFLAGS:+--extra-cflags="$FFMPEG_EXTRA_CFLAGS"} \
     ) > "$OUT/configure.log" 2>&1; then
+  if [ -f "$BUILD/ffbuild/config.log" ]; then
+    cp "$BUILD/ffbuild/config.log" "$OUT/ffbuild-config.log"
+  fi
   echo "❌ configure 失败，末 30 行："
   tail -30 "$OUT/configure.log"
   exit 1
@@ -125,7 +129,7 @@ esac
 tail -3 "$OUT/configure.log"
 echo "· make -j$JOBS"
 # 成功时保持静默（FFmpeg 构建输出上万行，会淹没 CI 日志）；失败时留末 40 行。
-# 交叉编译（zig cc / msys2 mingw64 / mac x86_64 交叉）是本脚本最易失败处，
+# 交叉/平台特化构建（zig cc / msys2 mingw64、clangarm64 / macos-15-intel 原生 --disable-asm）是本脚本最易失败处，
 # 全量丢弃输出会让 CI 只报退出码、无从判断病因，白搭一轮往返。
 if ! ( cd "$BUILD" && make -j"$JOBS" ) > "$OUT/make.log" 2>&1; then
   echo "❌ make 失败，末 40 行："

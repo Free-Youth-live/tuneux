@@ -87,9 +87,10 @@ object MediaStoreLoader {
                     ?: genreById[id]
                     ?: "未知流派"
                 meta[uri] = uniffi.tuneux_ffilayerx.TrackMetadata(
-                    title = c.getString(titleCol),
-                    artist = c.getString(artistCol),
-                    album = c.getString(albumCol),
+                    title = tagOrNull(c.getString(titleCol))
+                        ?: c.getString(nameCol)?.let(MediaNames::stripExtension)?.takeIf { it.isNotBlank() },
+                    artist = tagOrNull(c.getString(artistCol)),
+                    album = tagOrNull(c.getString(albumCol)),
                     trackNumber = null,
                     durationS = c.getLong(durationCol) / 1000.0,
                     sampleRate = null,
@@ -106,4 +107,9 @@ object MediaStoreLoader {
         LibraryStore.displayNames.value = LibraryStore.displayNames.value + displayNames
         LibraryStore.genres.value = LibraryStore.genres.value + genres
     }
+
+    /// 系统媒体库对缺失标签会给出 `<unknown>`，这不是文件内部信息，按缺失处理。
+    private fun tagOrNull(value: String?): String? = value
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) }
 }

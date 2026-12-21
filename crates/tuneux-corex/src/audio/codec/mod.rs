@@ -14,7 +14,12 @@
 pub(crate) mod cdda;
 pub(crate) mod decoder;
 pub(crate) mod dsd;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[path = "mobile_ffmpeg.rs"]
 pub(crate) mod ffmpeg;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod ffmpeg;
+pub(crate) mod ffmpeg_common;
 pub(crate) mod flac;
 pub(crate) mod ogg_opus;
 pub(crate) mod opus;

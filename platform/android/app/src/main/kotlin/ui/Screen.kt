@@ -19,6 +19,6 @@ enum class Screen {
     Settings,
     /** 音效：均衡器（corex 槽位）/ 压缩器。 */
     Effects,
-    /** 可视化：字符频谱 / 电平表，随快照刷新。 */
+    /** 频谱 / 波形 / VU 表：字符频谱与电平，随快照刷新。 */
     Visual,
 }

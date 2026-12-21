@@ -56,6 +56,7 @@ final class PlayerModel: ObservableObject {
     private var lastStateSave = Date.distantPast
     private var consecutiveFailures = 0
     private var userStopped = false
+    private var coverGeneration = 0
 
     private var currentItem: QueueItem? {
         guard let currentQueueIndex, queueItems.indices.contains(currentQueueIndex) else { return nil }
@@ -71,7 +72,12 @@ final class PlayerModel: ObservableObject {
         configureSystemMedia()
         if engine == nil {
             do {
-                engine = try FfiEngine(initialVolume: 0.8)
+                let created = try FfiEngine(initialVolume: 0.8)
+                if let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?.appendingPathComponent("Logs") {
+                    try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+                    _ = created.enableDiagnosticLog(path: logs.appendingPathComponent("tuneux-x.log").path)
+                }
+                engine = created
                 status = "引擎已就绪"
             } catch {
                 status = "引擎启动失败：\(error.localizedDescription)"
@@ -120,6 +126,8 @@ final class PlayerModel: ObservableObject {
     }
 
     func importM3UFile(_ url: URL) {
+        prepare()
+        guard acquireAccess(to: url) else { return }
         guard let paths = m3uReadPaths(path: url.path) else {
             let message = "M3U 中没有可用媒体路径"
             statusOverride = message
@@ -129,10 +137,17 @@ final class PlayerModel: ObservableObject {
         var items: [QueueItem] = []
         for path in paths {
             let mediaURL = URL(fileURLWithPath: path)
+            let scopeURL = mediaURL.deletingLastPathComponent()
+            guard acquireAccess(to: scopeURL) else { continue }
             if mediaURL.pathExtension.lowercased() == "cue" {
-                items.append(contentsOf: makeCueItems(url: mediaURL, scopeURL: url.deletingLastPathComponent()))
+                let cueItems = makeCueItems(url: mediaURL, scopeURL: scopeURL)
+                // 跨目录 CUE（FILE ../）：音频所在目录一并申请访问，书签随条目保存供恢复。
+                for audioPath in Set(cueItems.map { $0.audioPath }) {
+                    _ = acquireAccess(to: URL(fileURLWithPath: audioPath).deletingLastPathComponent())
+                }
+                items.append(contentsOf: cueItems)
             } else {
-                items.append(makeAudioItem(mediaURL, scopeURL: url.deletingLastPathComponent()))
+                items.append(makeAudioItem(mediaURL, scopeURL: scopeURL))
             }
         }
         guard !items.isEmpty else {
@@ -387,7 +402,7 @@ final class PlayerModel: ObservableObject {
             id: UUID(),
             audioPath: url.path,
             cueIndex: nil,
-            title: titleOverride ?? metadata?.title ?? url.lastPathComponent,
+            title: titleOverride ?? resolvedTitle(metadata?.title, url),
             performer: metadata?.artist,
             album: metadata?.album,
             albumPerformer: metadata?.artist,
@@ -405,6 +420,14 @@ final class PlayerModel: ObservableObject {
         let audioURL = URL(fileURLWithPath: audioFile, relativeTo: url.deletingLastPathComponent())
             .standardizedFileURL
         let scope = bookmarkData(for: scopeURL)
+        // FILE 可指向 CUE 所在目录之外（如 ../）：只书签 CUE 目录，恢复授权后
+        // 音频仍读不到；音频目录不在授权目录内时一并书签。
+        let scopePath = scopeURL.standardizedFileURL.path
+        let scopePrefix = scopePath.hasSuffix("/") ? scopePath : scopePath + "/"
+        let audioDir = audioURL.deletingLastPathComponent()
+        let audioScope = audioDir.path == scopePath || audioDir.path.hasPrefix(scopePrefix)
+            ? nil
+            : bookmarkData(for: audioDir)
         return sheet.tracks.map { track in
             QueueItem(
                 id: UUID(),
@@ -417,6 +440,7 @@ final class PlayerModel: ObservableObject {
                 startSecs: track.startSecs,
                 endSecs: track.endSecs,
                 scopeBookmark: scope,
+                audioScopeBookmark: audioScope,
                 sourcePath: url.path
             )
         }
@@ -548,11 +572,18 @@ final class PlayerModel: ObservableObject {
     }
 
     private func loadCover(for url: URL) {
-        guard let cover = probeCover(path: url.path) else {
-            coverImage = nil
-            return
+        // 封面读取与解码移到后台线程，避免主线程同步读盘 / 探测音频标签。
+        coverGeneration += 1
+        let ticket = coverGeneration
+        let album = albumName
+        coverImage = nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let image = resolveCoverImage(for: url, album: album)
+            await MainActor.run {
+                guard let self, self.coverGeneration == ticket else { return }
+                self.coverImage = image
+            }
         }
-        coverImage = UIImage(data: Data(cover.bytes))
     }
 
     private func nextCandidate() -> Int? {
@@ -597,6 +628,11 @@ final class PlayerModel: ObservableObject {
     }
 
     private func handleTrackFinished() {
+        // 自然完整播完（已实际产出样本）即成功：连续失败计数从零重新累计，
+        // 不在起播命令刚排队时清零，以免掩盖打开失败。
+        if let snapshot = engine?.snapshot(), snapshot.atEof, snapshot.positionS > 0 {
+            consecutiveFailures = 0
+        }
         if repeatMode == .single, let currentQueueIndex {
             playQueueItem(at: currentQueueIndex, manual: false)
             return
@@ -611,6 +647,8 @@ final class PlayerModel: ObservableObject {
 
     private func handleTrackSwitched() {
         guard let index = preloadedNextIndex, queueItems.indices.contains(index) else { return }
+        // 无缝切换成功同样视为一首成功播放，连续失败计数从零重新累计。
+        consecutiveFailures = 0
         preloadedNextIndex = nil
         presentQueueItem(at: index)
         savePlaybackState()
@@ -649,7 +687,8 @@ final class PlayerModel: ObservableObject {
             engine.send(command: .seek(secs: cueStart + pendingResumePosition))
             self.pendingResumePosition = nil
         }
-        updateLyrics(at: snapshot.positionS)
+        // 歌词与界面进度 / Seek 使用同一分轨相对时间轴（引擎 position 是源文件绝对时间）。
+        updateLyrics(at: max(0, snapshot.positionS - cueStart))
         let rate = snapshot.srcSampleRate.map { "\($0) Hz" } ?? "采样率未知"
         if snapshot.durationS > 0 {
             sourceDescription = [
@@ -790,21 +829,24 @@ final class PlayerModel: ObservableObject {
     }
 
     private func acquireAccess(for item: QueueItem) -> Bool {
-        guard let data = item.scopeBookmark else { return true }
-        do {
-            var stale = false
-            let url = try URL(
-                resolvingBookmarkData: data,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &stale
-            )
-            return acquireAccess(to: url)
-        } catch {
-            statusOverride = "恢复外部授权失败：\(error.localizedDescription)"
-            status = "恢复外部授权失败：\(error.localizedDescription)"
-            return false
+        // 跨目录 CUE 的音频目录书签与 CUE 目录书签都要恢复，缺一会读不到音频。
+        for data in [item.scopeBookmark, item.audioScopeBookmark].compactMap({ $0 }) {
+            do {
+                var stale = false
+                let url = try URL(
+                    resolvingBookmarkData: data,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &stale
+                )
+                guard acquireAccess(to: url) else { return false }
+            } catch {
+                statusOverride = "恢复外部授权失败：\(error.localizedDescription)"
+                status = "恢复外部授权失败：\(error.localizedDescription)"
+                return false
+            }
         }
+        return true
     }
 
     private func updateSystemMedia(snapshot: PlaybackSnapshot, force: Bool = false) {
@@ -914,6 +956,24 @@ final class PlayerModel: ObservableObject {
             return
         }
         runCueVerification(url: url, needsSecurityScope: false)
+    }
+
+    func runFingerprintVerification(_ url: URL) {
+        prepare()
+        guard acquireAccess(to: url) else {
+            verificationText = "指纹计算失败：无法取得文件访问权限"
+            return
+        }
+        verificationText = "正在计算 PCM 指纹：\(url.lastPathComponent)"
+        do {
+            let fingerprint = try decodeFingerprint(path: url.path)
+            let text = "PCM \(fingerprint.hash) · \(fingerprint.samples) 样本 · \(fingerprint.sampleRate ?? 0) Hz · \(fingerprint.channels ?? 0) 声道"
+            verificationText = text
+            NSLog("TUNEUX_PCM_FINGERPRINT %@ %@", url.lastPathComponent, text)
+        } catch {
+            verificationText = "指纹计算失败：\(error.localizedDescription)"
+            NSLog("TUNEUX_PCM_FINGERPRINT %@ 失败：%@", url.lastPathComponent, error.localizedDescription)
+        }
     }
 
     func runExternalFolderVerification(_ url: URL) {
@@ -1140,4 +1200,85 @@ final class PlayerModel: ObservableObject {
         timer?.invalidate()
         accessedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
     }
+}
+
+
+/// 显示标题：文件内部标题标签优先，为空才回退文件名（去扩展名，与桌面各端一致）。
+private func resolvedTitle(_ tagTitle: String?, _ url: URL) -> String {
+    if let tagTitle, !tagTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return tagTitle
+    }
+    return url.deletingPathExtension().lastPathComponent
+}
+
+/// 内嵌封面优先；缺失时回退到同目录 JPG/JPEG/PNG/BMP。
+/// 供正在播放页与系统媒体中心共用。
+func resolveCoverImage(for url: URL, album: String?) -> UIImage? {
+    if let cover = probeCover(path: url.path),
+       let image = UIImage(data: Data(cover.bytes)) {
+        return image
+    }
+    return folderCoverImage(for: url, album: album)
+}
+
+private func folderCoverImage(for url: URL, album: String?) -> UIImage? {
+    let directory = url.deletingLastPathComponent()
+    let extensions = ["jpg", "jpeg", "png", "bmp"]
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+        at: directory,
+        includingPropertiesForKeys: nil
+    ) else { return nil }
+    let candidates = entries
+        .filter { extensions.contains($0.pathExtension.lowercased()) }
+        .sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+    let conventional = ["cover", "folder", "front", "album"]
+    for stem in conventional {
+        for ext in extensions {
+            if let match = candidates.first(where: {
+                $0.deletingPathExtension().lastPathComponent.lowercased() == stem &&
+                    $0.pathExtension.lowercased() == ext
+            }), let data = try? Data(contentsOf: match),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+    }
+
+    var aliases: [String] = []
+    if let album {
+        let normalized = normalizedCoverName(album)
+        if !normalized.isEmpty { aliases.append(normalized) }
+    }
+    let folder = normalizedCoverName(directory.lastPathComponent)
+    if !folder.isEmpty {
+        let characters = Array(folder)
+        let leading = characters.count > 4 && characters.prefix(4).allSatisfy {
+            $0.isASCII && $0.isNumber
+        }
+        let trailing = characters.count > 4 && characters.suffix(4).allSatisfy {
+            $0.isASCII && $0.isNumber
+        }
+        if leading { aliases.append(String(characters.dropFirst(4))) }
+        if trailing { aliases.append(String(characters.dropLast(4))) }
+        if leading && trailing && characters.count > 8 {
+            aliases.append(String(characters.dropFirst(4).dropLast(4)))
+        }
+        aliases.append(folder)
+    }
+    for alias in aliases {
+        for ext in extensions {
+            if let match = candidates.first(where: {
+                normalizedCoverName($0.deletingPathExtension().lastPathComponent) == alias &&
+                    $0.pathExtension.lowercased() == ext
+            }), let data = try? Data(contentsOf: match),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+    }
+    return nil
+}
+
+private func normalizedCoverName(_ value: String) -> String {
+    value.lowercased().filter { $0.isLetter || $0.isNumber }
 }

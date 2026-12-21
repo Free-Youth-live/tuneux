@@ -6,7 +6,7 @@
 //!   含内嵌搜索输入框）；
 //! - `draw_lyrics_panel`：歌词面板（当前行居中高亮，随播放滚动）；
 //! - `draw_cover_panel`：专辑封面面板（halfblock 半块字符渲染）；
-//! - 私有辅助：`album_artists` / `album_total_duration`（播放列表分组
+//! - 私有辅助：`album_summary_of`（播放列表分组
 //!   视图的组头信息）；时长格式化用父模块共享的 `fmt_time`。
 //!
 //! 说明：浏览器/播放列表的搜索输入框不是独立弹窗，而是内嵌在
@@ -41,11 +41,29 @@ use tuneux_mediax::metadata;
 /// 封面像素取样（含主题处理）：暗屏主题（dim_screen）先做十字邻域轻模糊
 /// 模拟反射式 TFT 的柔边，再经 cover_pixel 抬高黑位、降低对比和饱和度；其余主题直接取色。
 /// 越界 / 透明像素按 cover_pixel 的透明口径处理。
-fn cover_px(rgba: &image::RgbaImage, px: u32, py: u32, w: u32, h: u32) -> Color {
+/// 取像素的抽象：当前曲目封面用 `image::RgbaImage`，封面墙缩略图用
+/// mediax 的 `CoverImage`（不向渲染层泄露 image 类型）。单态泛型零开销。
+trait CoverPixels {
+    fn at(&self, x: u32, y: u32) -> [u8; 4];
+}
+
+impl CoverPixels for image::RgbaImage {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.get_pixel(x, y).0
+    }
+}
+
+impl CoverPixels for tuneux_mediax::CoverImage {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.pixel(x, y)
+    }
+}
+
+fn cover_px<T: CoverPixels>(rgba: &T, px: u32, py: u32, w: u32, h: u32) -> Color {
     if py >= h || px >= w {
         return palette::cover_pixel(0, 0, 0, 0);
     }
-    let [cr, cg, cb, ca] = rgba.get_pixel(px, py).0;
+    let [cr, cg, cb, ca] = rgba.at(px, py);
     if ca <= 128 {
         return palette::cover_pixel(0, 0, 0, 0);
     }
@@ -55,7 +73,7 @@ fn cover_px(rgba: &image::RgbaImage, px: u32, py: u32, w: u32, h: u32) -> Color 
             let x = px as i32 + dx;
             let y = py as i32 + dy;
             if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
-                let [r, g, b, a] = rgba.get_pixel(x as u32, y as u32).0;
+                let [r, g, b, a] = rgba.at(x as u32, y as u32);
                 if a > 128 {
                     sr += r as u32;
                     sg += g as u32;
@@ -164,8 +182,8 @@ pub(super) fn draw_cover_panel(
 /// - **错误/空目录**特殊提示，避免误以为"渲染崩了"。
 ///
 /// # 滚动
-/// `browser.scroll()` 是首行对应的条目索引（在事件循环 ensure_visible
-/// 时算好），这里 `skip(scroll)` 跳过不可见部分，实现长列表滚动。
+/// `browser.scroll()` 是首行对应的条目索引（由事件循环的
+/// `center_on_selected` 算好），这里 `skip(scroll)` 跳过不可见部分，实现长列表滚动。
 pub(super) fn draw_browser(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -284,50 +302,33 @@ pub(super) fn draw_browser(
     frame.render_widget(Paragraph::new(lines), list_area);
 }
 
-/// 组头歌手：收集专辑内所有曲目的 artist（去重、去空、保持曲序）。
-fn album_artists(
+/// 组头汇总：曲目数 + 总时长 + **时长是否完整**。
+///
+/// 时长口径逐条目走 `album_summary`（CUE 取区间、末轨取「文件时长 − 起点」）。
+/// 不完整（组内还有条目没读到时长）时调用方必须显示占位而非数值——
+/// 元数据缓存按需填充，直接显示「已知部分之和」会让组头时长随光标
+/// 移动不断变大。
+fn album_summary_of(
     cache: &std::collections::HashMap<std::path::PathBuf, metadata::TrackMetadata>,
     playlist: &playlist::Playlist,
     track_indices: &[usize],
-) -> Vec<String> {
-    let mut artists: Vec<String> = Vec::new();
+) -> metadata::AlbumSummary {
+    let mut durations = Vec::with_capacity(track_indices.len());
+    let mut has_missing = false;
     for &i in track_indices {
-        if let Some(item) = playlist.items().get(i) {
-            if let Some(md) = cache.get(&item.path) {
-                if let Some(a) = &md.artist {
-                    if !a.is_empty() && !artists.contains(a) {
-                        artists.push(a.clone());
-                    }
-                }
+        match playlist.items().get(i) {
+            Some(item) => {
+                let (start_ms, end_ms) = match &item.cue {
+                    Some(cue) => (Some(cue.start_ms), cue.end_ms),
+                    None => (None, None),
+                };
+                let duration = cache.get(&item.path).and_then(|md| md.duration);
+                durations.push((start_ms, end_ms, duration));
             }
+            None => has_missing = true,
         }
     }
-    artists
-}
-
-/// 组头总时长：累加专辑内所有曲目的时长（秒）。
-fn album_total_duration(
-    cache: &std::collections::HashMap<std::path::PathBuf, metadata::TrackMetadata>,
-    playlist: &playlist::Playlist,
-    track_indices: &[usize],
-) -> f64 {
-    let mut total = 0.0;
-    for &i in track_indices {
-        let Some(item) = playlist.items().get(i) else {
-            continue;
-        };
-        let file_duration = cache.get(&item.path).and_then(|md| md.duration);
-        total += match &item.cue {
-            Some(cue) => match cue.end_ms {
-                Some(end) => end.saturating_sub(cue.start_ms) as f64 / 1000.0,
-                None => file_duration
-                    .map(|duration| (duration - cue.start_ms as f64 / 1000.0).max(0.0))
-                    .unwrap_or(0.0),
-            },
-            None => file_duration.unwrap_or(0.0),
-        };
-    }
-    total
+    metadata::album_summary(&durations, has_missing)
 }
 
 /// 播放列表面板。
@@ -378,12 +379,59 @@ pub(super) fn draw_playlist(
     } else {
         format!(" {} ({}) ", i18n.t("panel.playlist"), playlist.len())
     };
-    let block = Block::default().borders(Borders::ALL).title(Span::styled(
-        title,
-        Style::default()
-            .fg(title_color)
-            .add_modifier(Modifier::BOLD),
-    ));
+    // 底部统计栏（占底边框，不占列表行数；三产品统一口径）：
+    // 「共 N 首 · 总时长」；过滤时「匹配 N / 共 M 首 · 总时长」。
+    // 时长未读齐显示 --:--（与组头同口径，不显示部分和）。
+    let durations: Vec<_> = playlist
+        .items()
+        .iter()
+        .map(|item| {
+            metadata::item_duration_triple(item, cache.get(&item.path).and_then(|md| md.duration))
+        })
+        .collect();
+    let summary = metadata::playlist_summary(&durations, false);
+    let visible = if search_mode && !search_query.is_empty() {
+        // 过滤态显示命中数。rows 在分组视图下含组头，曲目数 = 条目行数。
+        let hit = rows
+            .iter()
+            .filter(|r| matches!(r, playlist::PlaylistRow::Track { .. }))
+            .count();
+        Some(hit)
+    } else {
+        None
+    };
+    let time_label = if summary.complete {
+        super::fmt_time(summary.total_secs as f64)
+    } else {
+        "--:--".to_string()
+    };
+    // 语言表取出的模板先绑定到变量：`t()` 返回借自语言表的 Cow，
+    // 不能把临时值的引用直接塞进函数实参。
+    let summary_fmt = i18n.t("group.list_summary");
+    let filtered_fmt = i18n.t("group.list_summary_filtered");
+    let stats = metadata::playlist_summary_text(
+        &summary,
+        visible,
+        playlist.len(),
+        &summary_fmt,
+        &filtered_fmt,
+        &time_label,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                format!(" {stats} "),
+                Style::default().fg(palette::pal().dim),
+            ))
+            .alignment(Alignment::Right),
+        );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -447,7 +495,7 @@ pub(super) fn draw_playlist(
     let selected = playlist.selected();
 
     // 滚动：按 playlist.scroll() 跳过不可见行，且最多只渲染可视高度。
-    // scroll 由事件循环的 ensure_visible 维护，保证选中项在可视区内。
+    // scroll 由事件循环的 center_playlist_selected 维护，让选中项位于可视区中央。
     let scroll = playlist.scroll();
     let visible_rows = list_area.height as usize;
 
@@ -467,15 +515,30 @@ pub(super) fn draw_playlist(
                 } else {
                     "▾"
                 };
-                let artists = album_artists(cache, playlist, track_indices);
-                let artist_label = if artists.len() > 3 {
+                let artists = metadata::album_artists(
+                    track_indices.iter().map(|&i| {
+                        playlist
+                            .items()
+                            .get(i)
+                            .and_then(|item| cache.get(&item.path))
+                            .and_then(|md| md.artist.as_deref())
+                    }),
+                    3,
+                );
+                let summary = album_summary_of(cache, playlist, track_indices);
+                // 歌手结论以「元数据读齐」为前提：只读到部分曲目时歌手名单
+                // 不完整（4 位歌手只读到 2 位会显示「甲、乙」而非「群星」）。
+                // 未读齐一律留空，读齐后再下结论。
+                let artist_label = if !summary.complete {
+                    String::new()
+                } else if artists.is_various {
                     i18n.t("group.various").to_string()
-                } else if artists.is_empty() {
-                    i18n.t("group.unknown_artist").to_string()
+                } else if !artists.names.is_empty() {
+                    artists.names.join("、")
                 } else {
-                    artists.join("、")
+                    i18n.t("group.unknown_artist").to_string()
                 };
-                let total = album_total_duration(cache, playlist, track_indices);
+                // 时长未读齐：显示占位。预取池会在数帧内补齐并触发重绘。
                 // 空专辑名 = 分组哨兵：显示层翻译为「未知专辑」（语言切换不漂移）。
                 let album_label = if album.is_empty() {
                     i18n.t("group.unknown_album")
@@ -485,9 +548,13 @@ pub(super) fn draw_playlist(
                 let count_label = i18n
                     .t("group.track_count")
                     .replace("{}", &track_indices.len().to_string());
+                let total_label = if summary.complete {
+                    super::fmt_time(summary.total_secs as f64)
+                } else {
+                    "--:--".to_string()
+                };
                 let text = format!(
-                    "{arrow} {album_label} - {artist_label} ({count_label}) ({})",
-                    super::fmt_time(total),
+                    "{arrow} {album_label} - {artist_label} ({count_label}) ({total_label})",
                 );
                 let is_selected =
                     matches!(selected, Some(playlist::Selection::Album(a)) if a == album);
@@ -700,8 +767,19 @@ fn truncate_to_width(s: &str, max_w: usize) -> String {
     out
 }
 
+/// 封面墙每格宽度（终端列）。封面按此宽度等比缩放。
+///
+/// 旧值 14 列 × 3 行——面积只有现在的一成，3 行高基本只看得出一个色块。
+/// 放大到 30 列后一屏（100 列面板）仍能并排 3 张专辑。
+pub(super) const COVER_CELL_W: u16 = 30;
+/// 封面墙每张封面的高度（终端行）。
+///
+/// 终端字符高宽比约 1:2，15 行 ≈ 30 列的视觉边长——封面是**正方形**的。
+/// 这是放大封面的关键：只加宽不加高会把封面压成扁条。
+pub(super) const COVER_H: u16 = 15;
+
 /// 封面网格浏览：按专辑去重，每格显示封面缩略图 + 专辑名，选中高亮。
-/// Enter 播放选中专辑第一首；↑↓/jk 移动；PageUp/PageDown 翻页。
+/// Enter 播放选中专辑第一首；方向键 / hjkl 在网格内移动；PageUp/PageDown 按行翻页。
 pub(super) fn draw_cover_browser(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -724,8 +802,7 @@ pub(super) fn draw_cover_browser(
         return;
     }
 
-    const CELL_W: u16 = 14;
-    const COVER_H: u16 = 3;
+    const CELL_W: u16 = COVER_CELL_W;
     let cell_h = COVER_H + 1;
     // 面板放不下一个整格（终端过窄 / 过矮）时直接不画：`.max(1)` 会让
     // cell_x + CELL_W 越过 inner 右边界，而 ratatui 只按整块 buffer 裁剪，
@@ -735,19 +812,17 @@ pub(super) fn draw_cover_browser(
         return;
     }
     let cols = (inner.width / CELL_W) as usize;
-    let rows = (inner.height / cell_h) as usize;
-    let visible = cols * rows;
+    let visible_rows = (inner.height / cell_h) as usize;
+    let visible = cols * visible_rows;
     app.cover_browser_visible = visible;
-    // 列表变短（删曲/清空）后 sel/scroll 可能越界——渲染时钳到有效范围，
-    // 否则没有格子被高亮、Enter 走 albums.get(sel) 得 None 无反应。
+    app.cover_browser_cols = cols;
+    // 渲染前兜底（口径统一在 CoverGrid::normalize）：列表变短 / 窗口缩放后
+    // 越界的 sel/scroll 钳回，并保证选中项所在行可见。
     let count = albums.len();
-    if app.cover_browser_sel >= count {
-        app.cover_browser_sel = count.saturating_sub(1);
-    }
-    if app.cover_browser_scroll >= count {
-        app.cover_browser_scroll = count.saturating_sub(1);
-    }
-    let start = app.cover_browser_scroll.min(albums.len().saturating_sub(1));
+    let grid = tuneux_mediax::CoverGrid::new(cols, visible, count);
+    (app.cover_browser_sel, app.cover_browser_scroll) =
+        grid.normalize(app.cover_browser_sel, app.cover_browser_scroll);
+    let start = (app.cover_browser_scroll * cols).min(count);
     let end = (start + visible).min(albums.len());
 
     for (i, (album, path)) in albums[start..end].iter().enumerate() {
@@ -758,9 +833,11 @@ pub(super) fn draw_cover_browser(
         let cell_y = inner.y + row * cell_h;
         let selected = idx == app.cover_browser_sel;
 
-        let thumb = app.cover_grid_thumb(path, CELL_W as u32, (COVER_H as u32) * 2);
+        let thumb = app
+            .cover_thumbs
+            .thumb(path, CELL_W as u32, (COVER_H as u32) * 2);
         if let Some(rgba) = thumb {
-            let (dw, dh) = (rgba.width(), rgba.height());
+            let (dw, dh) = (rgba.width, rgba.height);
             let cover_x = (CELL_W as u32).saturating_sub(dw) / 2;
             let cover_rows = dh.div_ceil(2);
             let cover_y = (COVER_H as u32).saturating_sub(cover_rows) / 2;
@@ -819,6 +896,193 @@ pub(super) fn draw_cover_browser(
 mod tests {
     use super::*;
 
+    /// 列表底部统计栏（占面板底边框，不占列表行数；三产品统一口径）。
+    ///
+    /// 离屏渲染真实面板，直接读底边框那一行的单元格文字：
+    /// ① 读齐 → 「共 N 首 · 总时长」；② 有时长未读到 → 显示 `--:--`。
+    #[test]
+    fn playlist_footer_summarizes_count_and_total_duration() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mk = |n: &str, d: Option<f64>| {
+            let path = std::path::PathBuf::from(format!("/music/{n}.flac"));
+            let item = playlist::PlaylistItem {
+                path: path.clone(),
+                album: Some("Album".into()),
+                track_number: None,
+                cue: None,
+            };
+            let md = metadata::TrackMetadata {
+                duration: d,
+                ..Default::default()
+            };
+            (item, path, md)
+        };
+        let i18n = tuneux_commonx::build_i18n("zh", crate::config::zh_table());
+        let render_footer = |cache: &std::collections::HashMap<
+            std::path::PathBuf,
+            metadata::TrackMetadata,
+        >|
+         -> String {
+            let mut playlist = playlist::Playlist::new();
+            for (n, d) in [("a", 240.0), ("b", 300.0), ("c", 360.0)] {
+                let dur = cache
+                    .get(&std::path::PathBuf::from(format!("/music/{n}.flac")))
+                    .and_then(|m| m.duration);
+                let _ = d;
+                let (item, _, _) = mk(n, dur);
+                playlist.add(item);
+            }
+            let rows = playlist.display_rows(crate::config::PlaylistView::Flat);
+            let backend = TestBackend::new(100, 12);
+            let mut terminal = Terminal::new(backend).expect("测试终端");
+            terminal
+                .draw(|frame| {
+                    let area = Rect::new(0, 0, 100, 12);
+                    draw_playlist(
+                        frame,
+                        area,
+                        &playlist,
+                        cache,
+                        &None,
+                        playlist::Panel::Playlist,
+                        &rows,
+                        false,
+                        "",
+                        &i18n,
+                    );
+                })
+                .expect("绘制");
+            let buf = terminal.backend().buffer();
+            (0..100)
+                .map(|x| buf[(x, 11)].symbol().chars().next().unwrap_or(' '))
+                .collect()
+        };
+        // 测试终端把每个 CJK 字符渲染成「字 + 间隔空格」，断言前去掉所有
+        // 空白，只比较可见字符。
+        let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+
+        // 读齐：总时长 240+300+360 = 900s = 15:00。
+        let full: std::collections::HashMap<_, _> = [("a", 240.0), ("b", 300.0), ("c", 360.0)]
+            .iter()
+            .map(|(n, d)| {
+                (
+                    std::path::PathBuf::from(format!("/music/{n}.flac")),
+                    metadata::TrackMetadata {
+                        duration: Some(*d),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let footer = render_footer(&full);
+        let flat = squash(&footer);
+        assert!(
+            flat.contains("共3首") && flat.contains("15:00"),
+            "读齐应显示总数与总时长，底边框实际：{footer:?}"
+        );
+        // 右对齐：底边框以左下角框线起始，统计文字在行内靠右。
+        assert!(
+            footer.trim_start().starts_with('└'),
+            "统计应靠右显示（行首是框线），实际：{footer:?}"
+        );
+
+        // 去掉一首的时长：显示占位而非部分和。
+        let mut partial = full.clone();
+        partial.remove(&std::path::PathBuf::from("/music/b.flac"));
+        let footer = render_footer(&partial);
+        assert!(
+            footer.contains("--:--"),
+            "未读齐应显示占位，实际：{footer:?}"
+        );
+        assert!(
+            !footer.contains("10:00") && !footer.contains("15:00"),
+            "不得显示部分和或完整值，实际：{footer:?}"
+        );
+    }
+
+    /// 封面墙首帧**不得同步建图**（后台化回归）。
+    ///
+    /// 旧实现在渲染线程里同步建图：每张封面「读标签取字节 → 解码 → 缩放」
+    /// 一两百毫秒，一屏 9 张 = 首次打开卡 1–2 秒。现在首帧只提交请求、
+    /// 格子留空；结果由后台池产出、逐帧合入。
+    ///
+    /// 用**不存在的文件**当请求源即可验证机制本身（负结果同样走池回传），
+    /// 不依赖本机是否有带封面的曲库：首帧必须几乎不耗时，且缓存里没有
+    /// 任何条目；合入之后缓存里出现「已确认无封面」的记录。
+    #[test]
+    fn cover_wall_first_frame_does_not_build_thumbs_synchronously() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let config = crate::config::Config::default();
+        let mut app = crate::tui::app::App::new(&config);
+        let n = 9usize;
+        for i in 0..n {
+            app.playlist.add(playlist::PlaylistItem {
+                path: std::path::PathBuf::from(format!("/nonexistent/cover/{i}.flac")),
+                album: Some(format!("Album {i}")),
+                track_number: None,
+                cue: None,
+            });
+        }
+        let i18n = tuneux_commonx::build_i18n("zh", crate::config::zh_table());
+        // 与真实主循环同序：每帧「合入已完成结果 → 渲染」。合入放在 main.rs，
+        // 渲染放在这里——只测渲染不测合入会让请求永远等不到结果。
+        let draw_once = |app: &mut crate::tui::app::App| {
+            app.cover_thumbs.drain(16);
+            let backend = TestBackend::new(100, 52);
+            let mut terminal = Terminal::new(backend).expect("测试终端");
+            terminal
+                .draw(|frame| {
+                    let area = Rect::new(0, 0, 100, 52);
+                    draw_cover_browser(frame, area, app, &i18n);
+                })
+                .expect("绘制");
+        };
+
+        // 首帧：提交请求但不建图（首帧的合入发生在渲染之前，此刻还无请求）。
+        let t = std::time::Instant::now();
+        draw_once(&mut app);
+        let first = t.elapsed();
+        // 首帧之后缓存必须为空：缩略图只能由后台池产出，渲染线程不建图。
+        assert_eq!(app.cover_thumbs.cached(), 0, "首帧不得同步产出缩略图");
+        // 请求已发出：全部可见格都在「在途」集合里（结果尚未合入）。
+        // 不断言池的 pending 计数——后台工人可能已经处理完，那取决于时序。
+        assert_eq!(
+            app.cover_thumbs.pending(),
+            n,
+            "首帧应把全部可见格提交给后台池"
+        );
+        assert_eq!(
+            app.cover_browser_visible, n,
+            "100 列 × 52 行应正好容纳 9 格"
+        );
+
+        // 后续帧：逐帧合入，直到「在途集合」清空——那才是结果都已合入的证据
+        //（池本身可能首帧后就空闲了，不能用池的忙闲当循环条件）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.cover_thumbs.pending() > 0 && std::time::Instant::now() < deadline {
+            draw_once(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            app.cover_thumbs.is_idle(),
+            "结果应在限时内全部合入，剩余在途 {}",
+            app.cover_thumbs.pending()
+        );
+        assert_eq!(app.cover_thumbs.cached(), n, "每个可见格都应有缓存记录");
+        // 负缓存：不存在的文件缓存为「无封面」——再取不再提交请求。
+        assert!(app
+            .cover_thumbs
+            .thumb(std::path::Path::new("/nonexistent/cover/0.flac"), 30, 30)
+            .is_none());
+        assert_eq!(app.cover_thumbs.pending(), 0, "负缓存命中不应重新提交");
+        // 首帧耗时应远小于同步建 9 张的时间（哪怕每张只要 20ms 也要 180ms）。
+        // 这里放宽到 1 秒，只为拦住「又改回同步建图」这种量级的回潮。
+        assert!(
+            first < std::time::Duration::from_secs(1),
+            "首帧耗时 {first:?}，疑似又回到同步建图"
+        );
+    }
+
     #[test]
     fn album_duration_uses_cue_ranges_not_whole_file_per_track() {
         let path = std::path::PathBuf::from("/music/album.flac");
@@ -854,6 +1118,72 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        assert_eq!(album_total_duration(&cache, &playlist, &[0, 1]), 100.0);
+        let summary = album_summary_of(&cache, &playlist, &[0, 1]);
+        // 10s（首轨区间）+ 90s（末轨：文件时长 100s − 起点 10s）= 100s，
+        // 而不是把整轨文件时长按分轨数累加成 200s。
+        assert!(summary.complete);
+        assert_eq!(summary.total_secs, 100);
+        assert_eq!(summary.track_count, 2);
+    }
+
+    /// 回归真实缺陷：元数据缓存按需填充（光标选中才读盘），组头曾把
+    /// 「已知部分之和」当总时长显示——用户每选中一首，组头时长就变大一点。
+    ///
+    /// 现在的契约：组内任一曲目时长未读到，即判「不完整」，调用方必须
+    /// 显示占位（--:--）而非数值。本测试固定该契约的两个关键点：
+    /// ① 只有部分曲目读过 → 不完整（哪怕已知部分之和恰好等于真实值也不行）；
+    /// ② 全部读过 → 完整且总时长正确。
+    #[test]
+    fn album_header_is_incomplete_until_every_track_duration_is_known() {
+        let make_item = |name: &str, track: u32| playlist::PlaylistItem {
+            path: std::path::PathBuf::from(format!("/music/{name}.flac")),
+            album: Some("Album".into()),
+            track_number: Some(track),
+            cue: None,
+        };
+        let mut playlist = playlist::Playlist::new();
+        playlist.add(make_item("a", 1));
+        playlist.add(make_item("b", 2));
+        playlist.add(make_item("c", 3));
+
+        // 启动恢复后的瞬间：缓存为空（没有任何曲目被选中过）。
+        let empty = std::collections::HashMap::new();
+        let s0 = album_summary_of(&empty, &playlist, &[0, 1, 2]);
+        assert!(!s0.complete, "缓存为空不得声称完整");
+        assert_eq!(s0.total_secs, 0);
+
+        // 光标只掠过第一首（时长 240s）：旧实现会在这里显示 4:00。
+        let one = std::collections::HashMap::from([(
+            std::path::PathBuf::from("/music/a.flac"),
+            metadata::TrackMetadata {
+                duration: Some(240.0),
+                ..Default::default()
+            },
+        )]);
+        let s1 = album_summary_of(&one, &playlist, &[0, 1, 2]);
+        assert!(
+            !s1.complete,
+            "还有两首未读：必须判不完整，不能显示部分和 240s"
+        );
+
+        // 三首都读到：完整，总时长 240+300+360 = 900s。
+        let mut all = one.clone();
+        all.insert(
+            std::path::PathBuf::from("/music/b.flac"),
+            metadata::TrackMetadata {
+                duration: Some(300.0),
+                ..Default::default()
+            },
+        );
+        all.insert(
+            std::path::PathBuf::from("/music/c.flac"),
+            metadata::TrackMetadata {
+                duration: Some(360.0),
+                ..Default::default()
+            },
+        );
+        let s2 = album_summary_of(&all, &playlist, &[0, 1, 2]);
+        assert!(s2.complete);
+        assert_eq!(s2.total_secs, 900);
     }
 }

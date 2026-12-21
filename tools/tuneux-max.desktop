@@ -6,5 +6,6 @@ Comment=不羁的青春（FreeYouth）· GUI 音乐播放器（纯离线）
 Exec=__EXEC__
 Icon=__ICON__
 Terminal=false
-Categories=Audio;Music;Player;
+# 主类别必须是 AudioVideo（freedesktop 规范：Audio / Music 均为其子类别）。
+Categories=AudioVideo;Audio;Music;
 Keywords=music;player;offline;

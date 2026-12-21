@@ -30,7 +30,12 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 PREFIX="$DATA_HOME/tuneux-max"
 APP_DIR="$DATA_HOME/applications"
 mkdir -p "$PREFIX" "$APP_DIR" "$HOME/.local/bin" "$DATA_HOME/icons"
-cp -R "$HERE/bin/." "$PREFIX/"
+# 只拷程序文件，不整目录复制：bin/ 里若混有用户数据（*.toml / *.log，例如在
+# 解包目录里试运行过），整目录复制会把它们盖到用户已安装的配置与播放列表上
+#（020「升级与卸载保护」：覆盖安装不得清空或改写生成物）。
+for ITEM in tuneux-max locales plugins ffmpeg; do
+  if [ -e "$HERE/bin/$ITEM" ]; then cp -R "$HERE/bin/$ITEM" "$PREFIX/"; fi
+done
 chmod +x "$PREFIX/tuneux-max"
 chmod +x "$PREFIX/ffmpeg/bin/ffmpeg" "$PREFIX/ffmpeg/bin/ffprobe"
 ln -sfn "$PREFIX/tuneux-max" "$HOME/.local/bin/tuneux-max"

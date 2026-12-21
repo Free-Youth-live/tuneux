@@ -8,8 +8,8 @@
 //!
 //! 解码职责抽象为 [DecoderBackend] trait，调用方（解码线程）只面向
 //! `Box<dyn DecoderBackend>`，不感知具体后端。当前有 symphonia / Opus /
-//! WavPack / FFmpeg / 自研 WAV / 自研 FLAC / 自研 CDDA / 自研 DSD 八个后端。FFmpeg 后端以子进程 IPC 方式
-//! 隔离 LGPL/GPL 许可传染，仅在桌面平台可选启用。所有后端经
+//! WavPack / FFmpeg / 自研 WAV / 自研 FLAC / 自研 CDDA / 自研 DSD 八个后端。
+//! FFmpeg 在桌面走子进程，在 Android/iOS 走独立 LGPL 动态库；所有后端经
 //! [open_backend] 工厂分发接入，无需改动调用方。
 //!
 //! ## 媒体源抽象
@@ -52,8 +52,8 @@ use super::wavpack::{is_wavpack_source, WavPackBackend};
 /// 能否真正播放由 [`open_backend`] 判定。
 pub const KNOWN_AUDIO_EXTS: &[&str] = &[
     // 原生进程内：symphonia / Opus / WavPack / 自研 DSD
-    "mp3", "flac", "wav", "ogg", "m4a", "aac", "alac", "opus", "wv", "dsf", "dff",
-    // ffmpeg 桥接长尾：随包附带或系统已装的 ffmpeg 才能播
+    "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "alac", "aiff", "aif", "opus", "wv", "dsf",
+    "dff", // ffmpeg 桥接长尾：随包附带或系统已装的 ffmpeg 才能播
     "ape", "wma", "flv", "tak", "mpc", "shn", "ac3", "dts", "tta", "mkv", "avi", "ts", "m2ts",
     "wmv", "mpg", "mpeg", "vob", "mp4", "mov", "rmvb",
 ];
@@ -322,8 +322,13 @@ fn dsd_probe_params(source: &MediaSource) -> Option<AudioParams> {
 fn dsd_probe_sample_rate(source: &MediaSource) -> Option<u32> {
     is_dsd_source(source).then_some(44100)
 }
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_ffmpeg(source: &MediaSource) -> Result<Box<dyn DecoderBackend>, DecodeError> {
     boxed(FfmpegBackend::open(source))
+}
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn open_ffmpeg(source: &MediaSource) -> Result<Box<dyn DecoderBackend>, DecodeError> {
+    FfmpegBackend::open(source)
 }
 
 /// Opus 技术参数探测：开自建后端取 params（标签留空由媒体层兜底）。
@@ -383,8 +388,11 @@ static BACKENDS: &[BackendEntry] = &[
         is_source: is_ffmpeg_source,
         open: open_ffmpeg,
         fallback_on_unsupported: false,
-        probe_sample_rate: Some(super::ffmpeg::probe_sample_rate), // 跟随音源采样率
-        probe_params: None,                                        // ffmpeg 长尾不参与元数据探测
+        probe_sample_rate: Some(super::ffmpeg::probe_sample_rate),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        probe_params: None,
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        probe_params: Some(super::ffmpeg::probe_params),
     },
 ];
 
@@ -397,9 +405,8 @@ pub fn open_backend(path: &Path) -> Result<Box<dyn DecoderBackend>, DecodeError>
 /// 工厂（媒体源版）：按 BACKENDS 注册表（私有常量，见本文件）分发到具体
 /// 解码后端；未注册扩展名先由 symphonia 按内容探测，失败后再回退 FFmpeg。
 ///
-/// 当前有 symphonia / Opus / WavPack / FFmpeg / 自研 WAV / 自研 FLAC / 自研 CDDA / 自研 DSD 八个后端。
-/// FFmpeg 后端为进程外 IPC，仅桌面可选、仅消费路径态源。返回
-/// `Box<dyn DecoderBackend>` 使调用方与具体后端解耦——这是"可插拔"的关键接缝。
+/// 桌面 FFmpeg 为进程外路径后端；Android/iOS 为进程内动态库后端，支持路径与
+/// 文件描述符。其余后端在各平台共用同一注册表和 `DecoderBackend` 抽象。
 pub fn open_backend_source(source: &MediaSource) -> Result<Box<dyn DecoderBackend>, DecodeError> {
     for entry in BACKENDS {
         if (entry.is_source)(source) {
@@ -578,8 +585,8 @@ impl DecoderBackend for SymphoniaBackend {
 /// 失败（打不开、无音频轨、无采样率信息）返回 None，调用方据此回退到
 /// "用设备默认采样率 + 软件重采样"的降级路径。
 ///
-/// 注意：本函数不覆盖 ffmpeg 长尾格式（ape/wma/tak 等）——这些格式恒返回
-/// None、恒走软件重采样（设计可接受：长尾格式本就走进程外解码，无原生直通）。
+/// FFmpeg 使用各自后端的探测钩子：桌面经 ffprobe，Android/iOS 打开动态库
+/// 后端取参数；失败时同样回退到设备默认采样率与软件重采样。
 // Path 薄封装：生产路径已切到 probe_sample_rate_source；本函数保留给
 // Path 口径的测试与外部调用方，非死代码。
 #[allow(dead_code)]
@@ -829,7 +836,16 @@ mod tests {
             ffmpeg.probe_sample_rate.is_some(),
             "ffmpeg 长尾跟随音源采样率（ffprobe 探测）"
         );
-        assert!(ffmpeg.probe_params.is_none(), "ffmpeg 长尾不参与元数据探测");
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert!(
+            ffmpeg.probe_params.is_none(),
+            "桌面 ffmpeg 长尾不参与元数据探测"
+        );
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        assert!(
+            ffmpeg.probe_params.is_some(),
+            "移动端 ffmpeg 应提供技术参数探测"
+        );
         assert!(
             !ffmpeg.fallback_on_unsupported,
             "ffmpeg 缺失不应回退 symphonia"

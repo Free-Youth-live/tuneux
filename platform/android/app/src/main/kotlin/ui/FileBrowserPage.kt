@@ -1,6 +1,5 @@
-// 文件浏览器（移动端）：浏览系统授权目录内的**全部文件**（不按类型过滤）；
-// 加入媒体库只接受当前支持的音频——视频容器在浏览中可见，但音轨解码待
-// 0.8.0 FFmpeg 进程内库接入后放开（跨产品约定的移动端能力门控）。
+// 文件浏览器（移动端）：浏览系统授权目录内的全部文件；加入媒体库接受
+// 可解码音频与可由 FFmpeg 读取音轨的视频容器，不显示视频画面。
 package tuneux.android.stage0.ui
 
 import android.content.Intent
@@ -12,6 +11,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +24,7 @@ import androidx.documentfile.provider.DocumentFile
 import tuneux.android.stage0.EngineHolder
 import tuneux.android.stage0.LibraryStore
 import tuneux.android.stage0.MediaTypes
+import tuneux.android.stage0.M3uStore
 import tuneux.android.stage0.SafRoots
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -37,11 +39,24 @@ fun FileBrowserPage(modifier: Modifier, onClose: () -> Unit) {
     val addFolderLabel = tr("添加文件夹", "Add folder")
     val emptyLabel = tr("尚未添加文件夹：点右上角添加系统授权目录", "No folders yet: use the top-right button")
     val addedLabel = tr("已加入媒体库", "Added to library")
-    val videoNote = tr(
-        "视频文件：音轨播放需 0.8.0 的 FFmpeg 接入，当前版本不加入媒体库",
-        "Video file: audio-track playback needs the 0.8.0 FFmpeg build; not added",
-    )
     val notMediaLabel = tr("非音频/视频文件，不能加入媒体库", "Not an audio/video file; cannot be added")
+    val importedTemplate = tr("已导入 %d 首，可在播放列表查看", "Imported %d tracks; open Play queue")
+    val importFailedLabel = tr("M3U 导入失败", "Failed to import M3U")
+    fun importPlaylist(entry: DocumentFile) {
+        val uri = entry.uri.toString()
+        Thread {
+            val result = runCatching { M3uStore.read(context, uri) }
+            android.util.Log.i("tuneux-engine", "m3u browser import: uri=$uri ok=${result.isSuccess} error=${result.exceptionOrNull()}")
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                result.onSuccess {
+                    EngineHolder.replacePlaylist(it.items, context)
+                    message = importedTemplate.format(it.items.size)
+                }.onFailure {
+                    message = importFailedLabel
+                }
+            }
+        }.start()
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             runCatching {
@@ -79,7 +94,7 @@ fun FileBrowserPage(modifier: Modifier, onClose: () -> Unit) {
             if (roots.isEmpty()) {
                 Text(emptyLabel, modifier = Modifier.padding(16.dp))
             }
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 items(roots) { uri ->
                     val doc = remember(uri) {
                         runCatching { DocumentFile.fromTreeUri(context, android.net.Uri.parse(uri)) }
@@ -96,18 +111,21 @@ fun FileBrowserPage(modifier: Modifier, onClose: () -> Unit) {
                 }
             }
         } else {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 items(entries) { entry ->
                     val name = entry.name ?: ""
                     val isDir = entry.isDirectory
                     val isAudio = MediaTypes.isAudio(name)
                     val isVideo = MediaTypes.isVideo(name)
+                    val isPlayable = MediaTypes.isPlayable(name)
+                    val isPlaylist = MediaTypes.isPlaylist(name)
                     ListItem(
                         headlineContent = { Text(name) },
                         leadingContent = {
                             Icon(
                                 when {
                                     isDir -> Icons.Filled.Folder
+                                    isPlaylist -> Icons.AutoMirrored.Filled.PlaylistPlay
                                     isAudio -> Icons.Filled.MusicNote
                                     isVideo -> Icons.Filled.Movie
                                     else -> Icons.Filled.Description
@@ -116,14 +134,24 @@ fun FileBrowserPage(modifier: Modifier, onClose: () -> Unit) {
                             )
                         },
                         trailingContent = {
-                            if (isAudio) {
-                                IconButton(onClick = {
-                                    EngineHolder.playItem(entry.uri.toString())
-                                }) {
-                                    Icon(
-                                        Icons.Filled.PlayArrow,
-                                        contentDescription = tr("播放", "Play"),
-                                    )
+                            when {
+                                isPlaylist -> {
+                                    IconButton(onClick = { importPlaylist(entry) }) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.PlaylistAdd,
+                                            contentDescription = tr("导入播放列表", "Import playlist"),
+                                        )
+                                    }
+                                }
+                                isPlayable -> {
+                                    IconButton(onClick = {
+                                        EngineHolder.playItem(entry.uri.toString())
+                                    }) {
+                                        Icon(
+                                            Icons.Filled.PlayArrow,
+                                            contentDescription = tr("播放", "Play"),
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -131,18 +159,21 @@ fun FileBrowserPage(modifier: Modifier, onClose: () -> Unit) {
                             onClick = {
                                 when {
                                     isDir -> stack = stack + entry
-                                    isAudio -> {
+                                    isPlaylist -> importPlaylist(entry)
+                                    isPlayable -> {
                                         LibraryStore.addItems(context, listOf(entry.uri.toString()))
                                         message = "$addedLabel：$name"
                                     }
-                                    isVideo -> message = videoNote
                                     else -> message = notMediaLabel
                                 }
                             },
                             onLongClick = {
-                                if (isAudio) {
-                                    LibraryStore.addItems(context, listOf(entry.uri.toString()))
-                                    message = "$addedLabel：$name"
+                                when {
+                                    isPlaylist -> importPlaylist(entry)
+                                    isPlayable -> {
+                                        LibraryStore.addItems(context, listOf(entry.uri.toString()))
+                                        message = "$addedLabel：$name"
+                                    }
                                 }
                             },
                         ),

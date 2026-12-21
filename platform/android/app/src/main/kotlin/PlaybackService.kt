@@ -73,11 +73,12 @@ class PlaybackService : Service() {
     private fun metadataKey(): MetadataKey {
         val path = EngineHolder.currentPath.value
         val meta = path?.let { LibraryStore.metadata.value[it] }
+        val cue = path?.let(CueLoader::parseEntry)
         val duration = meta?.durationS ?: EngineHolder.snapshot.value?.durationS ?: 0.0
         return MetadataKey(
             title = currentTitle(),
-            artist = meta?.artist ?: "",
-            album = meta?.album ?: "",
+            artist = cue?.performer ?: meta?.artist ?: "",
+            album = cue?.albumTitle ?: meta?.album ?: "",
             durationMs = (duration * 1000).toLong(),
         )
     }
@@ -375,24 +376,20 @@ class PlaybackService : Service() {
         } else {
             "Not playing"
         }
-        if (path.startsWith("cue://")) {
-            val cueTitle = path.removePrefix("cue://").split('|').getOrNull(3)
-            if (!cueTitle.isNullOrBlank()) return cueTitle
-        }
+        CueLoader.parseEntry(path)?.title?.takeIf { it.isNotBlank() }?.let { return it }
         return LibraryStore.metadata.value[path]?.title?.takeIf { it.isNotBlank() }
-            ?: LibraryStore.displayNames.value[path]
-            ?: path.substringAfterLast('/')
+            ?: MediaNames.baseName(applicationContext, path)
     }
 
     private fun savePlaylist() {
-        android.util.Log.i("tuneux-engine", "save: current=${EngineHolder.currentPath.value} pos=${EngineHolder.snapshot.value?.positionS}")
+        android.util.Log.i("tuneux-engine", "save: current=${EngineHolder.currentPath.value} pos=${EngineHolder.savedPosition()}")
         runCatching {
             PlaylistStore.save(
                 applicationContext,
                 PlaylistState(
                     files = EngineHolder.playlist.value,
                     currentPath = EngineHolder.currentPath.value,
-                    positionS = EngineHolder.snapshot.value?.positionS ?: 0.0,
+                    positionS = EngineHolder.savedPosition(),
                 ),
             )
         }.onFailure {
@@ -408,7 +405,7 @@ class PlaybackService : Service() {
         }
         val path = state.currentPath
         if (path != null && state.positionS > 5.0 && !userStopped()) {
-            if (path.startsWith("content://") || java.io.File(path).exists()) {
+            if (path.startsWith("content://") || java.io.File(path).exists() || CueLoader.parseEntry(path) != null) {
                 EngineHolder.playResumeItem(path, state.positionS)
             }
         }

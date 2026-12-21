@@ -60,6 +60,8 @@ pub struct Palette {
     pub monochrome: bool,
     /// 反射式 TFT 封面渲染（皮肤键 `dim_screen`）。
     pub dim_screen: bool,
+    /// 灰白/暗彩的 STN 外观标记；fx 不使用它切换点阵效果。
+    pub stn: bool,
 }
 
 pub use tuneux_mediax::BarStyle;
@@ -93,12 +95,13 @@ impl Default for Palette {
             block_spectrum: false,
             monochrome: false,
             dim_screen: false,
+            stn: false,
         }
     }
 }
 
 impl Palette {
-    /// 终端原生配色（全 None 沿用终端默认色 + 单线框），也是皮肤解析基底。
+    /// 终端原生配色（文字沿用终端默认色 + 单线框，频谱灰柱白帽），也是皮肤解析基底。
     /// 选择器里的终端原生观感由随包皮肤提供。
     pub fn terminal() -> Self {
         Self {
@@ -111,8 +114,8 @@ impl Palette {
             fkey_num: None,
             passthrough_fg: Color::White,
             resample_fg: Color::DarkGray,
-            bar_fg: None,
-            peak_fg: None,
+            bar_fg: Some(Color::Rgb(153, 153, 153)),
+            peak_fg: Some(Color::White),
             grid_fg: None,
             level_low: None,
             level_mid: None,
@@ -124,6 +127,7 @@ impl Palette {
             block_spectrum: false,
             monochrome: false,
             dim_screen: false,
+            stn: false,
         }
     }
 
@@ -216,10 +220,12 @@ impl Palette {
                 _ => {}
             }
         }
+        pal.stn = matches!(skin_name(text).as_deref(), Some("灰白" | "暗彩"));
         any.then_some(pal)
     }
 }
 
+/// STN 点阵效果仅由 max 实现；fx 保留皮肤颜色与字符绘制，不进入点阵分支。
 /// 从皮肤文本提取皮肤名（`name=` 行）。
 ///
 /// 皮肤名为显示用途（皮肤选择器清单）；缺省 None，调用方用文件名兜底。
@@ -331,10 +337,11 @@ mod tests {
         assert_eq!(pal.level_high, Some(Color::Rgb(0xff, 0x00, 0x00)));
         assert_eq!(pal.bar_style, BarStyle::Hanzi);
 
-        // 非法风格值回落 Matrix；缺键回落默认（柱体 None = 内置亮绿）。
+        // 非法风格值回落 Matrix；缺键保持终端原生灰柱白帽。
         let pal2 = Palette::from_skin("bar_style=bogus\n").expect("风格键可解析");
         assert_eq!(pal2.bar_style, BarStyle::Matrix);
-        assert_eq!(pal2.bar_fg, None);
+        assert_eq!(pal2.bar_fg, Some(Color::Rgb(153, 153, 153)));
+        assert_eq!(pal2.peak_fg, Some(Color::White));
     }
 
     /// 皮肤名提取：name= 键优先；缺省 / 空值 / 注释行均返回 None。
@@ -454,7 +461,7 @@ mod tests {
 
     #[test]
     fn terminal_is_native_fallback() {
-        // 终端原生项：全 None 沿用终端默认色 + 单线框。
+        // 终端原生项：文字沿用终端默认色，频谱固定灰柱白帽。
         let pal = Palette::terminal();
         assert_eq!(pal.bg, None);
         assert_eq!(pal.fg, None);
@@ -462,5 +469,16 @@ mod tests {
         assert_eq!(pal.border_type, BorderType::Plain);
         assert_eq!(pal.menu_bg, None);
         assert_eq!(pal.fkey_num, None);
+        assert_eq!(pal.bar_fg, Some(Color::Rgb(153, 153, 153)));
+        assert_eq!(pal.peak_fg, Some(Color::White));
+    }
+
+    #[test]
+    fn stn_skin_marks_do_not_change_palette_colors() {
+        let graywhite =
+            Palette::from_skin("name=灰白\nmonochrome=true\nblock_spectrum=false\n").expect("灰白");
+        let dimcolor = Palette::from_skin("name=暗彩\ndim_screen=true\n").expect("暗彩");
+        assert!(graywhite.stn && dimcolor.stn);
+        assert!(graywhite.monochrome && dimcolor.dim_screen);
     }
 }

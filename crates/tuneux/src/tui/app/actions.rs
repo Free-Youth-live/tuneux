@@ -49,6 +49,47 @@ impl App {
         self.refresh_preload(config);
     }
 
+    /// 检查并移除失效路径：删掉文件已不存在的条目（`Ctrl+Y`）。
+    ///
+    /// 删的是当前播放项时停止播放；列表清空时清空曲目元数据。删除后重算
+    /// 预载目标，防止曲终切入已移除的曲目。与 fx / max 的同名菜单项同一
+    /// 行为、同一快捷键（008：同一操作，三个产品按同一个键）。
+    ///
+    /// 注意：外接盘未挂载时，盘上的曲目会被当作失效移除——这是用户主动
+    /// 发起的命令，不做自动推断。
+    pub fn remove_missing_paths(&mut self, config: &Config) {
+        let mut removed = 0usize;
+        for index in (0..self.playlist.len()).rev() {
+            if self
+                .playlist
+                .items()
+                .get(index)
+                .is_some_and(|item| !item.path.exists())
+            {
+                let was_current = self.playlist.current_index() == Some(index);
+                self.playlist.remove(index);
+                if was_current {
+                    if let Some(engine) = &self.engine {
+                        engine.send(audio::AudioCmd::Stop);
+                    }
+                    self.reset_current_track_state();
+                }
+                removed += 1;
+            }
+        }
+        if self.playlist.is_empty() {
+            self.reset_current_track_state();
+        }
+        self.refresh_preload(config);
+        if removed == 0 {
+            let message = self.i18n.t("playlist.no_missing").into_owned();
+            self.flash_message(&message);
+        } else {
+            let message = format!("{}：{removed}", self.i18n.t("playlist.missing_removed"));
+            self.flash_message(&message);
+        }
+    }
+
     /// 清空「当前曲目」相关状态（元数据 / 路径 / 频谱 / 歌词 / 封面缓存），
     /// 供删除当前曲、清空列表等场景复用（与 fx 同名方法同源）。
     fn reset_current_track_state(&mut self) {
@@ -59,7 +100,7 @@ impl App {
         self.cover_cache = None;
         self.cover_thumb = None;
         self.cover_failed_path = None;
-        self.cover_thumb_cache.clear();
+        self.cover_thumbs.clear();
     }
 
     /// 把单个音频或视频路径加入列表，复用同名 CUE 展开与去重规则。
@@ -118,7 +159,7 @@ impl App {
         }
     }
 
-    /// 双击 M3U / Ctrl+O：与显式载入命令一致，替换当前播放列表。
+    /// 浏览器 Enter 打开 M3U / Ctrl+O：与显式载入命令一致，替换当前播放列表。
     ///
     /// 先读取并校验列表、再替换：读取失败（文件缺失/损坏）或解析结果为空时
     /// 保留原列表，避免「先清空再失败」把用户列表清掉。

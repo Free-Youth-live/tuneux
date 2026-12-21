@@ -290,14 +290,26 @@ impl App {
             // 空列表无可导航：不吞键，让 c 仍能关闭封面面板。
             return false;
         }
+        // 网格导航口径统一在 tuneux_mediax::CoverGrid（三产品共用）：
+        // 左右在本行内移动、到行首/行尾不换行；上下按行；翻页按行；
+        // scroll 是起始行而不是起始格。
+        let grid = tuneux_mediax::CoverGrid::new(
+            self.cover_browser_cols,
+            self.cover_browser_visible,
+            count,
+        );
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.cover_browser_sel = self.cover_browser_sel.saturating_sub(1);
-                self.cover_browser_scroll_into_view(count);
+                self.cover_browser_sel = grid.up(self.cover_browser_sel)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.cover_browser_sel = (self.cover_browser_sel + 1).min(count - 1);
-                self.cover_browser_scroll_into_view(count);
+                self.cover_browser_sel = grid.down(self.cover_browser_sel);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.cover_browser_sel = grid.left(self.cover_browser_sel);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.cover_browser_sel = grid.right(self.cover_browser_sel);
             }
             KeyCode::Enter => {
                 if let Some((_, path)) = albums.get(self.cover_browser_sel) {
@@ -309,30 +321,21 @@ impl App {
                 }
             }
             KeyCode::PageDown => {
-                let step = self.cover_browser_visible.max(1);
-                self.cover_browser_scroll = (self.cover_browser_scroll + step).min(count - 1);
-                self.cover_browser_sel = self.cover_browser_scroll;
+                let (scroll, sel) = grid.page_down(self.cover_browser_scroll);
+                self.cover_browser_scroll = scroll;
+                self.cover_browser_sel = sel;
             }
             KeyCode::PageUp => {
-                let step = self.cover_browser_visible.max(1);
-                self.cover_browser_scroll = self.cover_browser_scroll.saturating_sub(step);
-                self.cover_browser_sel = self.cover_browser_scroll;
+                let (scroll, sel) = grid.page_up(self.cover_browser_scroll);
+                self.cover_browser_scroll = scroll;
+                self.cover_browser_sel = sel;
             }
             _ => return false,
         }
+        // 选中项滚入可视窗（按行）。
+        self.cover_browser_scroll =
+            grid.scroll_into_view(self.cover_browser_sel, self.cover_browser_scroll);
         true
-    }
-
-    /// 让选中项滚入可视窗：选中在 scroll 之前则回退 scroll，超出窗口末尾则前推 scroll。
-    fn cover_browser_scroll_into_view(&mut self, count: usize) {
-        let visible = self.cover_browser_visible.max(1);
-        if self.cover_browser_sel < self.cover_browser_scroll {
-            self.cover_browser_scroll = self.cover_browser_sel;
-        }
-        if self.cover_browser_sel >= self.cover_browser_scroll + visible {
-            self.cover_browser_scroll = self.cover_browser_sel + 1 - visible;
-        }
-        self.cover_browser_scroll = self.cover_browser_scroll.min(count - 1);
     }
 
     /// 处理一个按键事件。返回 false 表示请求退出。
@@ -348,6 +351,11 @@ impl App {
         }
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.load_playlist_m3u(config);
+            return true;
+        }
+        // Ctrl+Y：检查并移除失效路径（Y = 移除；与 fx / max 同键）。
+        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.remove_missing_paths(config);
             return true;
         }
 

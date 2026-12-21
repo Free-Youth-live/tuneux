@@ -38,4 +38,6 @@ pub mod verify;
 pub use caps::{manifest_plugin_id, parse_manifest, CapError, Capability};
 pub use ids::{COMP_ID, EQ_ID, SKIN_ID, VIS_ID};
 pub use runtime::{HostError, HostState, LoadedPlugin, WasmHost};
-pub use verify::{classify, verify_signature, LoadPolicy, Tristate, TrustList, OFFICIAL_PUBKEY};
+pub use verify::{
+    classify, signed_message, verify_signature, LoadPolicy, Tristate, TrustList, OFFICIAL_PUBKEY,
+};

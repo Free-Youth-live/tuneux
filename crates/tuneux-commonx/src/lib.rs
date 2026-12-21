@@ -26,6 +26,9 @@
 //! - [`fs_browser`]：目录浏览的数据 / 导航内核（`Entry` / `FsBrowser` /
 //!   递归收集 / 符号链接环防护 / Windows 盘符与隐藏目录过滤）。
 //!   浏览器不按扩展名限制可见条目；播放列表准入由产品与媒体数据层负责。
+//! - [`file_picker`]：文件/文件夹选择的目录导航、路径输入与多选状态。
+//! - [`recent`]：最近文件/文件夹路径的去重、置顶、限量和失效清理。
+//! - [`lcd_text`]：max 使用的 STN 5×7 点阵字形、16 档量化与 120ms 历史状态。
 
 #![deny(missing_docs)]
 // 测试代码允许 unwrap：断言失败即测试失败，语义与生产路径不同
@@ -33,16 +36,22 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod config_status;
+pub mod confirm;
+pub mod file_picker;
 pub mod float;
 pub mod fs_browser;
 pub mod gauge;
 pub mod i18n;
 pub mod keymap;
+pub mod lcd_text;
+pub mod list_scroll;
 // 媒体键（Linux MPRIS / Windows rdev）默认不启用：rdev 是系统级低层键盘钩子。
 // 需要媒体键的产品经 `features = ["media-key"]` 显式启用。
 #[cfg(feature = "media-key")]
 pub mod media_key;
 pub mod path;
+pub mod persistence;
+pub mod recent;
 pub mod save_warning;
 pub mod ui;
 
@@ -51,6 +60,9 @@ pub use fs_browser::FsBrowser;
 pub use gauge::{gauge_cells, GaugeCell, GaugeKind, NeedlePhys, GAUGE_MIN_H, GAUGE_MIN_W};
 pub use i18n::{build_i18n, scan_langs, I18n, LangTable};
 pub use keymap::{canonical_key_name, parse_key_desc, validate_keymap};
-pub use path::{atomic_write, cleanup_stale_temp, is_writable, portable_path, startup_cleanup};
+pub use path::{
+    atomic_write, cleanup_stale_temp, default_music_dir, is_writable, portable_path,
+    startup_cleanup,
+};
 pub use save_warning::non_utf8_save_message;
 pub use ui::{FocusTarget, UiAction, UiMode, UiModel};

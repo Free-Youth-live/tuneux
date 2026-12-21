@@ -14,6 +14,7 @@ use ratatui::{
 };
 
 use crate::tui::palette;
+use tuneux_mediax::metadata::PropertyRowKind;
 
 /// 弹窗底：清掉下层内容后按主题重铺底色/字色。
 ///
@@ -129,7 +130,9 @@ pub(super) fn draw_properties(
     i18n: &tuneux_commonx::I18n,
 ) {
     let box_w = area.width.min(64);
-    let box_h = area.height.min(15);
+    // 最多 14 行内容（标题 / 艺人 / 专辑 / 最多 7 行扩展标签 / 技术信息 / 时长 / 路径 /
+    // 关闭提示）+ 2 行边框；15 行时全标签曲目会把路径和提示挤掉。
+    let box_h = area.height.min(18);
     let box_area = Rect {
         x: area.x + (area.width.saturating_sub(box_w)) / 2,
         y: area.y + (area.height.saturating_sub(box_h)) / 2,
@@ -146,7 +149,6 @@ pub(super) fn draw_properties(
     let inner = block.inner(box_area);
     frame.render_widget(block, box_area);
 
-    let label = |k: &str| format!("{}: ", i18n.t(k));
     let dim = Style::default().fg(palette::pal().dim);
     let mut lines: Vec<Line> = Vec::new();
     // 引擎回落：FFmpeg 长尾曲目的文件探测只有兜底记录（技术字段全
@@ -156,6 +158,8 @@ pub(super) fn draw_properties(
         .current_metadata
         .clone()
         .map(|md| md.overlaid_with_engine_params(app.engine.as_ref().and_then(|e| e.src_params())));
+    // 行的文字与顺序由 mediax 统一给出（三产品逐字一致，含「标签: 值」分隔）；
+    // 这里只按行类上色、按弹窗宽度截断。
     match &overlaid {
         None => lines.push(Line::styled(
             i18n.t("msg.empty").into_owned(),
@@ -163,72 +167,13 @@ pub(super) fn draw_properties(
         )),
         Some(md) => {
             let w = inner.width as usize;
-            let unknown = |k: &str| i18n.t(k).into_owned();
-            lines.push(Line::styled(
-                trunc(
-                    &md.title
-                        .clone()
-                        .unwrap_or_else(|| unknown("metadata.unknown_title")),
-                    w,
-                ),
-                Style::default()
-                    .fg(palette::pal().title_fg.unwrap_or(Color::Yellow))
-                    .add_modifier(Modifier::BOLD),
-            ));
-            lines.push(Line::styled(
-                format!(
-                    "{}{}",
-                    label("metadata.artist_label"),
-                    trunc(
-                        &md.artist
-                            .clone()
-                            .unwrap_or_else(|| unknown("metadata.unknown_artist")),
-                        w
-                    )
-                ),
-                Style::default(),
-            ));
-            lines.push(Line::styled(
-                format!(
-                    "{}{}",
-                    label("metadata.album_label"),
-                    trunc(
-                        &md.album
-                            .clone()
-                            .unwrap_or_else(|| unknown("metadata.unknown_album")),
-                        w
-                    )
-                ),
-                Style::default(),
-            ));
-            let channels = format!("{}: {}", i18n.t("prop.channels"), md.channels.unwrap_or(0));
-            let tech = format!(
-                "{} {} · {} · {} · {} {}",
-                label("prop.codec"),
-                md.codec.as_deref().unwrap_or(&i18n.t("msg.unknown_format")),
-                md.bitrate_label(),
-                md.sample_rate_label(),
-                md.bits_label(),
-                channels,
-            );
-            lines.push(Line::styled(trunc(&tech, w), dim));
-            let dur = md
-                .duration
-                .map(super::fmt_time)
-                .unwrap_or_else(|| "??:??".to_string());
-            lines.push(Line::styled(
-                format!("{}{}", label("prop.duration"), dur),
-                dim,
-            ));
-            if let Some(path) = app.current_file_path() {
-                lines.push(Line::styled(
-                    format!(
-                        "{}{}",
-                        label("prop.path"),
-                        trunc(&path.display().to_string(), w)
-                    ),
-                    dim,
-                ));
+            for row in md.property_rows(app.current_file_path(), |k| i18n.t(k).into_owned()) {
+                let style = if row.kind == PropertyRowKind::Tag {
+                    Style::default()
+                } else {
+                    dim
+                };
+                lines.push(Line::styled(trunc(&row.text, w), style));
             }
         }
     }
@@ -238,4 +183,94 @@ pub(super) fn draw_properties(
     );
     lines.push(hint);
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_properties;
+
+    /// 把属性弹窗画到 100×24 的测试后端，返回去掉空白的整屏文本。
+    fn rendered(app: &crate::tui::app::App) -> String {
+        let i18n = tuneux_commonx::build_i18n("zh", crate::config::zh_table());
+        tuneux_displayx::render_compact_text(100, 24, |frame| {
+            draw_properties(frame, ratatui::layout::Rect::new(0, 0, 100, 24), app, &i18n)
+        })
+        .expect("基础版属性弹窗应可绘制")
+    }
+
+    /// 属性弹窗的扩展标签行：有则显示（专辑艺术家 / 日期 / 碟号 / 曲号 / 作曲 / 指挥 /
+    /// 演奏者）；与艺人相同的专辑艺术家不单列；编码名原样带出（`DSD128`）；
+    /// 全部标签都在时路径与关闭提示仍画得出来。
+    #[test]
+    fn properties_popup_lists_extended_tags() {
+        let config = crate::config::Config::default();
+        let mut app = crate::tui::app::App::new(&config);
+        // 路径行取自播放列表的当前条目（current_file_path）。
+        app.playlist.add(crate::playlist::PlaylistItem {
+            path: std::path::PathBuf::from("/m/a.dsf"),
+            album: None,
+            track_number: None,
+            cue: None,
+        });
+        app.playlist.set_current(0);
+        app.current_metadata = Some(tuneux_mediax::metadata::TrackMetadata {
+            title: Some("曲".to_string()),
+            artist: Some("甲".to_string()),
+            album_artist: Some("甲".to_string()),
+            album: Some("专辑".to_string()),
+            track_number: Some(3),
+            disc_number: Some(1),
+            disc_total: Some(2),
+            date: Some("2001-05-03".to_string()),
+            composer: Some("巴赫".to_string()),
+            conductor: Some("克伦佩勒".to_string()),
+            performer: Some("格伦·古尔德".to_string()),
+            codec: Some("DSD128".to_string()),
+            ..Default::default()
+        });
+        let text = rendered(&app);
+        for expected in [
+            "日期: 2001-05-03",
+            "碟号: 1/2",
+            "曲号: 3",
+            "作曲: 巴赫",
+            "指挥: 克伦佩勒",
+            "演奏者: 格伦·古尔德",
+            "编码: DSD128",
+            "/m/a.dsf",
+        ] {
+            let expected = expected.replace(' ', "");
+            assert!(
+                text.contains(&expected),
+                "属性弹窗应包含 {expected:?}\n{text}"
+            );
+        }
+        assert!(!text.contains("专辑艺术家"), "专辑艺术家与艺人相同，不单列");
+
+        // 属性行请求的每个语言表键都必须在中文表里——缺键时界面会原样显示键名
+        //（守卫只查「英文表 ⊇ 中文表」，查不出这一向）。
+        let i18n = tuneux_commonx::build_i18n("zh", crate::config::zh_table());
+        for key in tuneux_mediax::metadata::PROPERTY_ROW_KEYS {
+            assert_ne!(i18n.t(key), *key, "基础版中文表缺键 {key}");
+        }
+
+        // 没有扩展标签的曲目：一行都不多画。
+        app.current_metadata = Some(tuneux_mediax::metadata::TrackMetadata {
+            title: Some("曲".to_string()),
+            artist: Some("甲".to_string()),
+            ..Default::default()
+        });
+        let text = rendered(&app);
+        for absent in [
+            "日期:",
+            "碟号:",
+            "曲号:",
+            "作曲:",
+            "指挥:",
+            "演奏者:",
+            "专辑艺术家",
+        ] {
+            assert!(!text.contains(absent), "{absent:?} 不应出现");
+        }
+    }
 }

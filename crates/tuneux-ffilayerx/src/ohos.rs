@@ -273,6 +273,40 @@ pub extern "C" fn tuneux_ohos_ffi_abi() -> u32 {
     crate::FFI_ABI
 }
 
+/// 设置应用沙盒内的诊断日志路径并启用滚动日志。
+///
+/// # Safety
+/// `path` 必须是当前调用期间有效的 NUL 结尾字符串。
+#[no_mangle]
+pub unsafe extern "C" fn tuneux_ohos_enable_log(path: *const c_char) -> i32 {
+    if path.is_null() {
+        set_error("日志路径为空");
+        return -1;
+    }
+    // SAFETY：由本函数调用契约保证；字符串只在当前调用内借用。
+    let path = unsafe { CStr::from_ptr(path) }
+        .to_string_lossy()
+        .into_owned();
+    let ready = ensure_engine();
+    if ready != 0 {
+        return ready;
+    }
+    let Ok(guard) = engine_slot().lock() else {
+        set_error("引擎锁不可用");
+        return -1;
+    };
+    let Some(engine) = guard.as_ref() else {
+        set_error("引擎尚未启动");
+        return -2;
+    };
+    if engine.enable_diagnostic_log(path) {
+        0
+    } else {
+        set_error("诊断日志创建失败");
+        -4
+    }
+}
+
 /// Node-API 起播入口；路径必须是应用进程可读的本地文件。
 ///
 /// # Safety
@@ -401,6 +435,111 @@ pub unsafe extern "C" fn tuneux_ohos_take_error(buffer: *mut c_char, capacity: u
         buffer.add(count).write(0);
     }
     1
+}
+
+/// 文件内部标签（C ABI）。字符串由本层分配，调用方用完必须经 `tuneux_ohos_free_tags`
+/// 归还；读取失败时各指针为空，释放同样安全。
+#[repr(C)]
+pub struct NativeTags {
+    title: *mut c_char,
+    artist: *mut c_char,
+    album: *mut c_char,
+    track_number: i32,
+}
+
+fn tags_c_string(value: Option<String>) -> *mut c_char {
+    value
+        .and_then(|text| CString::new(text).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// 把探测结果写入调用方的结构；无论成败都先把结构清零，保证释放安全。
+fn fill_tags(out: *mut NativeTags, metadata: Option<crate::TrackMetadata>) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    // SAFETY：由本函数调用契约保证 out 可写；全零结构对调用方是合法的「空标签」。
+    unsafe { out.write(std::mem::zeroed()) };
+    let Some(metadata) = metadata else {
+        return -2;
+    };
+    let tags = NativeTags {
+        title: tags_c_string(metadata.title),
+        artist: tags_c_string(metadata.artist),
+        album: tags_c_string(metadata.album),
+        track_number: metadata
+            .track_number
+            .and_then(|number| i32::try_from(number).ok())
+            .unwrap_or(0),
+    };
+    // SAFETY：out 已检查非空且可写。
+    unsafe { out.write(tags) };
+    0
+}
+
+/// 读取本地路径文件的内部标签（只读容器头与标签，不解码音频）。0 表示已读取，负数为失败。
+///
+/// # Safety
+/// `path` 必须是当前调用期间有效的 NUL 结尾字符串，`out` 必须指向可写的 `NativeTags`。
+#[no_mangle]
+pub unsafe extern "C" fn tuneux_ohos_probe_path(path: *const c_char, out: *mut NativeTags) -> i32 {
+    let metadata = if path.is_null() {
+        None
+    } else {
+        // SAFETY：由本函数调用契约保证；字符串只在当前调用内借用。
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_string_lossy()
+            .into_owned();
+        crate::probe_track(path)
+    };
+    fill_tags(out, metadata)
+}
+
+/// 读取已打开文件描述符的内部标签；描述符所有权随调用移交本层（无论成败都会关闭）。
+/// 0 表示已读取，负数为失败。
+///
+/// # Safety
+/// `hint` 必须是当前调用期间有效的 NUL 结尾字符串（可为空指针），`fd` 处于打开状态，
+/// `out` 必须指向可写的 `NativeTags`。
+#[no_mangle]
+pub unsafe extern "C" fn tuneux_ohos_probe_fd(
+    fd: i32,
+    hint: *const c_char,
+    out: *mut NativeTags,
+) -> i32 {
+    if fd < 0 {
+        return fill_tags(out, None);
+    }
+    let hint = if hint.is_null() {
+        String::new()
+    } else {
+        // SAFETY：由本函数调用契约保证；名称只在当前调用内复制。
+        unsafe { CStr::from_ptr(hint) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    if hint.is_empty() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY：所有权由调用方移交；没有名称无法判定格式，直接归还描述符。
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        return fill_tags(out, None);
+    }
+    fill_tags(out, crate::probe_track_fd(fd, hint))
+}
+
+/// 归还 `tuneux_ohos_probe_path` / `tuneux_ohos_probe_fd` 输出的字符串；
+/// 传入全零结构同样安全。
+///
+/// # Safety
+/// `tags` 必须是上述函数写入的结构，且尚未经本函数释放过。
+#[no_mangle]
+pub unsafe extern "C" fn tuneux_ohos_free_tags(tags: NativeTags) {
+    for pointer in [tags.title, tags.artist, tags.album] {
+        if !pointer.is_null() {
+            // SAFETY：指针来自 CString::into_raw，与 from_raw 配对且只在此处释放一次。
+            drop(unsafe { CString::from_raw(pointer) });
+        }
+    }
 }
 
 static FINGERPRINT: Mutex<(bool, Option<String>)> = Mutex::new((false, None));

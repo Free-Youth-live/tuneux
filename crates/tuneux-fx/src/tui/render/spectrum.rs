@@ -19,7 +19,8 @@ use tuneux_displayx::rng_next;
 use super::{pal_style, panel_border};
 use crate::tui::theme::{BarStyle, Palette};
 
-/// 频谱面板：单声道竖向密柱，Matrix 风格（亮绿 + 细字符，每帧随机换）。
+/// 频谱面板：单声道竖向密柱；字符池、颜色与实心块由当前皮肤的
+/// `bar_style` / `bar_fg` / `block_spectrum` 决定，Matrix 仅为默认风格。
 ///
 /// `N_BANDS` 频段按显示列数做 max-pooling 降采样：每显示列取对应频段最大值，
 /// 保证任意宽度下都画满、峰值不丢。
@@ -28,7 +29,7 @@ pub(super) fn draw_audio_panel(
     frame: &mut ratatui::Frame,
     area: Rect,
     engine: &Option<audio::Engine>,
-    frame_tick: u64,
+    time_tick: u64,
     pal: &Palette,
     peaks: &std::cell::RefCell<audio::spectrum::SpectrumPeakHold>,
     dt: std::time::Duration,
@@ -64,7 +65,7 @@ pub(super) fn draw_audio_panel(
         inner,
         &spectrum,
         &peaks_out,
-        frame_tick,
+        time_tick,
         tuneux_displayx::SpectrumStyle {
             pool: pal.bar_style.pool(),
             col_width: pal.bar_style.col_width(),
@@ -114,7 +115,7 @@ const BAND_MATRIX_POOL: &[&str] = &["█", "▓", "▒", "░"];
 /// 字符池判定与电平表同口径：Matrix（默认）用方块渐进池（按柱位均匀
 /// 分布，越左越实），其余风格随 bar_style 池逐格随机取用（与电平 / 频谱
 /// 同观感）；颜色随 band_low / band_mid / band_high（缺省回落 bar_fg
-/// 频谱柱色）。`seed` 决定随机序列（每帧不同）。
+/// 频谱柱色）。`seed` 为 100ms 时间槽种子，同槽重绘不变。
 pub(super) fn draw_band_column(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -208,14 +209,13 @@ pub(super) fn draw_band_column(
 /// 实时电平柱图（L/R 上下两行水平柱）。
 ///
 /// 数据来自 [`audio::Engine::level_lr`]（音频回调实时累计的 L/R peak，0.0-1.0）。
-/// 柱体用乱码字符（随帧变化），颜色按电平阈值：<60% 绿、60-85% 黄、≥85% 红。
+/// 所有皮肤沿用字符池与阈值色，不使用 STN 点阵或回落残影。
 pub(super) fn draw_level_meter(
     frame: &mut ratatui::Frame,
     area: Rect,
     engine: &Option<audio::Engine>,
-    frame_tick: u64,
+    time_tick: u64,
     pal: &Palette,
-
     i18n: &tuneux_commonx::I18n,
 ) {
     let block = Block::default()
@@ -235,19 +235,19 @@ pub(super) fn draw_level_meter(
     // 拆 L/R 上下两行（固定行高：高度 2 时 Percentage 分配会把第二行挤成
     // 0 行导致 R 不显示——回归测试 level_meter_renders_both_channels 守护）。
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(inner);
-    draw_vu_row(frame, rows[0], level_l, "L", frame_tick, pal);
+    draw_vu_row(frame, rows[0], level_l, "L", time_tick, pal);
     draw_vu_row(
         frame,
         rows[1],
         level_r,
         "R",
-        frame_tick.wrapping_add(0xC0FFEE),
+        time_tick.wrapping_add(0xC0FFEE),
         pal,
     );
 }
 
-/// 单个声道的横向 VU 柱：`{label} {百分比}  乱码柱体`。
-/// `seed` 决定乱码字符的随机性，每帧不同。
+/// 单个声道的横向 VU 柱：`{label} {百分比}  柱体`。
+/// `seed` 决定乱码字符的随机性（按时间槽变化，不受鼠标重绘加速）。
 fn draw_vu_row(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -259,12 +259,6 @@ fn draw_vu_row(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    // 电平字符口径：bar_style 为 Matrix（默认 / 原版风格）时用 0.5.0 方块渐进
-    // 池（独立成族）；皮肤选非 Matrix 风格（blocks/ascii/hanzi）时与频谱同池。
-    // 阈值色随皮肤（level_low/mid/high），缺省回落绿/黄/红。
-    const POOL_CHARS: &[char] = &['░', '▒', '▓', '█', '#', '@', '*', '+'];
-    let bar_style = pal.bar_style;
-    let col_w = bar_style.col_width();
 
     let w = area.width as usize;
     let level = level.clamp(0.0, 1.0);
@@ -279,6 +273,13 @@ fn draw_vu_row(
 
     let label_text = format!("{} {:3}% ", label, (level * 100.0) as u32);
     let label_w = label_text.chars().count();
+
+    // 电平字符口径：bar_style 为 Matrix（默认 / 原版风格）时用 0.5.0 方块渐进
+    // 池（独立成族）；皮肤选非 Matrix 风格（blocks/ascii/hanzi）时与频谱同池。
+    // 阈值色随皮肤（level_low/mid/high），缺省回落绿/黄/红。
+    const POOL_CHARS: &[char] = &['░', '▒', '▓', '█', '#', '@', '*', '+'];
+    let bar_style = pal.bar_style;
+    let col_w = bar_style.col_width();
     let bar_cols = w.saturating_sub(label_w) / col_w; // 柱位数（hanzi 2 列一格）
     let active_cells = (level * bar_cols as f32).ceil() as usize;
 
@@ -318,7 +319,7 @@ pub(super) fn draw_oscilloscope(
     area: Rect,
     engine: &Option<audio::Engine>,
     pal: &Palette,
-    frame_tick: u64,
+    time_tick: u64,
 
     i18n: &tuneux_commonx::I18n,
 ) {
@@ -341,11 +342,11 @@ pub(super) fn draw_oscilloscope(
         .unwrap_or([[0.0; audio::spectrum::WAVEFORM_LEN]; 2]);
     let rows =
         Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(inner);
-    draw_wave_band(frame, rows[0], &l, "L", frame_tick, pal);
-    draw_wave_band(frame, rows[1], &r, "R", frame_tick, pal);
+    draw_wave_band(frame, rows[0], &l, "L", time_tick, pal);
+    draw_wave_band(frame, rows[1], &r, "R", time_tick, pal);
 }
 
-/// 单个声道的双边波形：中线基线，波形点用风格池字符（随帧变化）。
+/// 单个声道的双边波形：中线基线，波形点用风格池字符（按 100ms 时间槽变化）。
 /// 波形点颜色随皮肤 bar_fg（与频谱柱同色），中线随 grid_fg；hanzi 风格
 /// 下波形点 2 列宽，横向采样点数减半。
 fn draw_wave_band(
@@ -353,7 +354,7 @@ fn draw_wave_band(
     area: Rect,
     wave: &[f32],
     label: &str,
-    frame_tick: u64,
+    time_tick: u64,
     pal: &Palette,
 ) {
     if area.width < 3 || area.height < 3 {
@@ -375,7 +376,7 @@ fn draw_wave_band(
     let mid_color = pal.grid_fg.unwrap_or(Color::DarkGray);
     let mid_ch: &str = if col_w == 2 { "──" } else { "-" };
     let blank: &str = if col_w == 2 { "  " } else { " " };
-    let mut rng = frame_tick ^ 0x9E37_79B9;
+    let mut rng = time_tick ^ 0x9E37_79B9;
     let mut lines = Vec::with_capacity(h);
     for row in 0..h {
         let mut spans = Vec::with_capacity(bar_cols + 1);
@@ -474,6 +475,35 @@ mod tests {
             .collect();
         assert!(text.contains('L'), "L 行应在：{text:?}");
         assert!(text.contains('R'), "R 行应在：{text:?}");
+    }
+
+    #[test]
+    fn stn_skins_use_regular_character_meter_without_braille() {
+        for pal in [
+            Palette::from_skin("name=灰白\nmonochrome=true\nblock_spectrum=false\n")
+                .expect("灰白皮肤"),
+            Palette::from_skin("name=暗彩\ndim_screen=true\n").expect("暗彩皮肤"),
+        ] {
+            let backend = ratatui::backend::TestBackend::new(32, 1);
+            let mut terminal = ratatui::Terminal::new(backend).expect("建终端");
+            terminal
+                .draw(|f| super::draw_vu_row(f, f.area(), 0.75, "L", 0, &pal))
+                .expect("绘制");
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("L  75%"), "应保留正常百分比标签：{text:?}");
+            assert!(
+                !text
+                    .chars()
+                    .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch)),
+                "双 TUI 不得绘制 Braille 点阵电平条：{text:?}"
+            );
+        }
     }
 
     /// 三桶中栏渲染守护：独立面板边框 + 标题在位，高 / 中 / 低三行齐备，

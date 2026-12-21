@@ -90,19 +90,29 @@ fn crc16_update(crc: u16, byte: u8) -> u16 {
 // 位读器（MSB 在前，基于 ReadSeek 流；按字节消费记账维护帧级 CRC-8/16）
 // =============================================================================
 
-/// 流式位读器：每次从流按需取字节填入 64 位缓冲，MSB 优先消费。
-/// 预读可能越出当前消费点，因此 CRC 不随取入更新，而随**消费**更新——
-/// 取入的字节进待消费队列，位数用尽才计入帧级 CRC（`fcrc8` / `fcrc16`，
-/// 每帧由 start_frame 清零，与 FLAC「CRC 只覆盖本帧」的语义对齐）。
+/// 默认文件读缓冲大小（64 KiB，避免逐字节系统调用）。
+const IO_BUF_CAPACITY: usize = 64 * 1024;
+
+/// 帧头探测读缓冲大小（256 字节足够覆盖任意合法 FLAC 帧头）。
+const PROBE_BUF_CAPACITY: usize = 256;
+
+/// 流式位读器：先按块读入内存缓冲，再按需装入 64 位位缓冲，MSB 优先消费。
+///
+/// 不变量：任意 `read_bits` / `read_unary` / `align_byte` 之后，剩余未消费位数
+/// `self.bits` 始终在 `0..=7`；因此每次处于字节边界（帧起点、帧头 CRC-8 之前、
+/// `align_byte` 后的帧尾 CRC-16 之前）时 `self.bits == 0`，所有已取入字节都
+/// 已被完整消费且下一字节尚未取入，故可在字节取入时直接更新帧级 CRC-8/16。
 struct BitReader {
     file: Box<dyn ReadSeek>,
-    /// 位缓冲（有效位在低位侧，共 `bits` 位）。
+    /// 批量读缓冲，消除逐字节 `read(&mut [0u8; 1])` 系统调用。
+    io_buf: Vec<u8>,
+    io_pos: usize,
+    io_len: usize,
+    /// 位缓冲（有效位在低位侧，共 `bits` 位，高位恒为 0）。
     buf: u64,
     bits: u32,
-    /// 已取入的总字节位置（文件偏移）。
+    /// 已移入位缓冲的总字节位置（文件偏移）。
     pos: u64,
-    /// 已取入但未完全消费的字节（值 + 残余未消费位数）。
-    pending: std::collections::VecDeque<(u8, u8)>,
     /// 本帧已消费字节的 CRC-8 / CRC-16（start_frame 清零）。
     fcrc8: u8,
     fcrc16: u16,
@@ -112,25 +122,32 @@ struct BitReader {
 
 impl BitReader {
     fn new(file: impl ReadSeek + 'static, pos: u64) -> Self {
+        Self::with_capacity(file, pos, IO_BUF_CAPACITY)
+    }
+
+    fn with_capacity(file: impl ReadSeek + 'static, pos: u64, capacity: usize) -> Self {
         Self {
             file: Box::new(file),
+            io_buf: vec![0u8; capacity.max(64)],
+            io_pos: 0,
+            io_len: 0,
             buf: 0,
             bits: 0,
             pos,
-            pending: std::collections::VecDeque::new(),
             fcrc8: 0,
             fcrc16: 0,
             eof: false,
         }
     }
 
-    /// 重新定位（seek 后缓冲与待消费队列作废、帧 CRC 重置）。
+    /// 重新定位（seek 后读缓冲与位缓冲作废、帧 CRC 重置）。
     fn reset_to(&mut self, pos: u64) -> Result<(), DecodeError> {
         self.file.seek(SeekFrom::Start(pos))?;
+        self.io_pos = 0;
+        self.io_len = 0;
         self.buf = 0;
         self.bits = 0;
         self.pos = pos;
-        self.pending.clear();
         self.fcrc8 = 0;
         self.fcrc16 = 0;
         self.eof = false;
@@ -139,46 +156,53 @@ impl BitReader {
 
     /// 帧起点：帧级 CRC 清零（FLAC 的 CRC-8/16 均只覆盖本帧）。
     fn start_frame(&mut self) {
+        debug_assert_eq!(self.bits, 0, "帧起点必须处于字节边界");
         self.fcrc8 = 0;
         self.fcrc16 = 0;
     }
 
-    /// 从文件补一字节入缓冲；返回是否成功（文件尾返回 false）。
-    fn fill_byte(&mut self) -> Result<bool, DecodeError> {
-        let mut b = [0u8; 1];
-        match self.file.read(&mut b) {
-            Ok(0) => {
-                self.eof = true;
-                Ok(false)
+    /// 从批量缓冲取一字节并计入帧级 CRC；文件尾返回 `Ok(None)`。
+    #[inline]
+    fn next_byte(&mut self) -> Result<Option<u8>, DecodeError> {
+        if self.io_pos == self.io_len {
+            loop {
+                match self.file.read(&mut self.io_buf) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Ok(None);
+                    }
+                    Ok(n) => {
+                        self.io_pos = 0;
+                        self.io_len = n;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(DecodeError::Io(e.to_string())),
+                }
             }
-            Ok(_) => {
-                self.buf = (self.buf << 8) | u64::from(b[0]);
-                self.bits += 8;
-                self.pos += 1;
-                self.pending.push_back((b[0], 8));
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => self.fill_byte(),
-            Err(e) => Err(DecodeError::Io(e.to_string())),
         }
+        let byte = self.io_buf[self.io_pos];
+        self.io_pos += 1;
+        self.pos += 1;
+        self.fcrc8 = crc8_update(self.fcrc8, byte);
+        self.fcrc16 = crc16_update(self.fcrc16, byte);
+        Ok(Some(byte))
     }
 
-    /// 消费 n 位：逐字节记账，用尽的字节计入帧级 CRC。
+    /// 从批量缓冲补一字节入位缓冲；文件尾返回 false。
+    #[inline]
+    fn fill_byte(&mut self) -> Result<bool, DecodeError> {
+        let Some(byte) = self.next_byte()? else {
+            return Ok(false);
+        };
+        self.buf = (self.buf << 8) | u64::from(byte);
+        self.bits += 8;
+        Ok(true)
+    }
+
+    /// 消费 n 位，保持 `self.buf` 高位清零。
+    #[inline]
     fn consume(&mut self, n: u32) {
-        let mut left = n;
-        while left > 0 {
-            let Some((.., bits_left)) = self.pending.front_mut() else {
-                break; // 不变量：pending 位数恒等于 buf 位数，不应到此
-            };
-            let take = (*bits_left as u32).min(left);
-            *bits_left -= take as u8;
-            left -= take;
-            if *bits_left == 0 {
-                let (b, _) = self.pending.pop_front().expect("front 已确认存在");
-                self.fcrc8 = crc8_update(self.fcrc8, b);
-                self.fcrc16 = crc16_update(self.fcrc16, b);
-            }
-        }
         self.bits -= n;
         self.buf &= if self.bits == 64 {
             u64::MAX
@@ -190,6 +214,7 @@ impl BitReader {
     }
 
     /// 读 n 位（0 ≤ n ≤ 32）。不足且文件尾 → 截断类 Decode 错误。
+    #[inline]
     fn read_bits(&mut self, n: u32) -> Result<u32, DecodeError> {
         Ok(self.read_bits64(n)? as u32)
     }
@@ -200,6 +225,7 @@ impl BitReader {
     /// 64 位窗口，`fill_byte` 的 `buf << 8` 在残留位数 > 56 时会把最早
     /// 的位移出丢失——单次填装最多支撑「≤32 位请求 + 8 位余量」。
     /// 拆段后每段 ≤ 32 位，任意 n（含 64）都安全；MSB 优先的流序语义不变。
+    #[inline]
     fn read_bits64(&mut self, n: u32) -> Result<u64, DecodeError> {
         debug_assert!(n <= 64);
         if n == 0 {
@@ -221,6 +247,7 @@ impl BitReader {
     }
 
     /// 读带符号 n 位（补码）。
+    #[inline]
     fn read_signed(&mut self, n: u32) -> Result<i64, DecodeError> {
         if n == 0 {
             return Ok(0);
@@ -230,23 +257,47 @@ impl BitReader {
         Ok(((v << shift) as i64) >> shift)
     }
 
-    /// 读一元编码（连续 0 的个数，遇 1 停）。
+    /// 读一元编码（连续 0 的个数，遇 1 停），用 `leading_zeros` 按字节加速。
+    #[inline]
     fn read_unary(&mut self) -> Result<u32, DecodeError> {
         let mut q = 0u32;
+        if self.buf != 0 {
+            let zeros = self.buf.leading_zeros() - (64 - self.bits);
+            self.consume(zeros + 1);
+            return Ok(zeros);
+        }
+        q += self.bits;
+        self.bits = 0;
         loop {
-            let bit = self.read_bits(1)?;
-            if bit == 1 {
+            let Some(byte) = self.next_byte()? else {
+                return Err(DecodeError::Decode("帧中途到达文件尾（截断）".into()));
+            };
+            if byte == 0 {
+                q += 8;
+                // 防御：畸流下一元长度不可能超过一块样本数 × 64。
+                if q > 1_000_000 {
+                    return Err(DecodeError::Decode("一元编码超长（流损坏）".into()));
+                }
+            } else {
+                let zeros = byte.leading_zeros();
+                q += zeros;
+                if q > 1_000_000 {
+                    return Err(DecodeError::Decode("一元编码超长（流损坏）".into()));
+                }
+                let rem = 7 - zeros;
+                self.bits = rem;
+                self.buf = if rem == 0 {
+                    0
+                } else {
+                    u64::from(byte) & ((1u64 << rem) - 1)
+                };
                 return Ok(q);
-            }
-            q += 1;
-            // 防御：畸流下一元长度不可能超过一块样本数 × 64。
-            if q > 1_000_000 {
-                return Err(DecodeError::Decode("一元编码超长（流损坏）".into()));
             }
         }
     }
 
-    /// 字节对齐（丢弃不足一字节的残余位；残余位属本帧字节，计入 CRC）。
+    /// 字节对齐（丢弃不足一字节的残余位；残余位属本帧字节，已计入 CRC）。
+    #[inline]
     fn align_byte(&mut self) {
         let drop = self.bits % 8;
         self.consume(drop);
@@ -473,7 +524,7 @@ fn scan_frame_start(
             // 逐候选解析帧头（独立读取器；CRC-8 校验同步真实性）。
             let mut pf = source.open().ok()?;
             pf.seek(SeekFrom::Start(abs)).ok()?;
-            let mut br = BitReader::new(pf, abs);
+            let mut br = BitReader::with_capacity(pf, abs, PROBE_BUF_CAPACITY);
             if let Ok(hdr) = parse_frame_header(&mut br, info) {
                 if hdr.first_sample <= target {
                     return Some((abs, hdr.first_sample));
@@ -816,6 +867,7 @@ fn decode_frame(
     }
     // 帧尾按字节对齐后读 CRC-16（覆盖本帧全部字节，不含本字段自身）。
     r.align_byte();
+    debug_assert_eq!(r.bits, 0, "帧尾 CRC-16 前必须处于字节边界");
     let computed = r.fcrc16;
     let expected = r.read_bits(16)? as u16;
     if computed != expected {
@@ -824,29 +876,34 @@ fn decode_frame(
         )));
     }
 
-    // 声道去相关。
+    // 声道去相关（原地写回，避免每帧克隆两声道样本向量）。
     match header.assignment {
         ChannelAssignment::Independent(_) => {}
         ChannelAssignment::LeftSide => {
-            // left = l（原样，写回保持借用安全的一致结构）、side = l - s。
-            let (l, s) = (out[0].clone(), out[1].clone());
-            for i in 0..l.len() {
-                out[1][i] = l[i] - s[i];
+            let (first, rest) = out.split_at_mut(1);
+            let l = &first[0];
+            let r = &mut rest[0];
+            for (lv, rv) in l.iter().zip(r.iter_mut()) {
+                *rv = lv - *rv;
             }
         }
         ChannelAssignment::RightSide => {
-            // left = right + side（out[0] 写回 left，与枚举文档一致）。
-            let (s, rr) = (out[0].clone(), out[1].clone());
-            for i in 0..s.len() {
-                out[0][i] = rr[i] + s[i];
+            let (first, rest) = out.split_at_mut(1);
+            let l = &mut first[0];
+            let rr = &rest[0];
+            for (lv, rv) in l.iter_mut().zip(rr.iter()) {
+                *lv += rv;
             }
         }
         ChannelAssignment::MidSide => {
-            let (m, s) = (out[0].clone(), out[1].clone());
-            for i in 0..m.len() {
-                let mid = (m[i] << 1) | (s[i] & 1);
-                out[0][i] = (mid + s[i]) >> 1;
-                out[1][i] = (mid - s[i]) >> 1;
+            let (first, rest) = out.split_at_mut(1);
+            let m = &mut first[0];
+            let s = &mut rest[0];
+            for (mv, sv) in m.iter_mut().zip(s.iter_mut()) {
+                let side = *sv;
+                let mid = (*mv << 1) | (side & 1);
+                *mv = (mid + side) >> 1;
+                *sv = (mid - side) >> 1;
             }
         }
     }
@@ -910,7 +967,8 @@ impl FlacBackend {
         let data_end = file.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
         let mut probe = source.open().map_err(DecodeError::from)?;
         probe.seek(std::io::SeekFrom::Start(first_frame_offset))?;
-        let mut header_reader = BitReader::new(probe, first_frame_offset);
+        let mut header_reader =
+            BitReader::with_capacity(probe, first_frame_offset, PROBE_BUF_CAPACITY);
         if parse_frame_header(&mut header_reader, &meta.info).is_err() {
             let scan_from = (meta.first_frame_offset + 64 * 1024).min(data_end.saturating_sub(1));
             if let Some((offset, _)) =
@@ -1837,6 +1895,7 @@ mod tests {
             Ok(p) => std::path::PathBuf::from(p),
             Err(_) => return,
         };
+        let t_ref = std::time::Instant::now();
         let mut reference =
             super::super::decoder::SymphoniaBackend::open(&MediaSource::from_path(&path))
                 .expect("symphonia 应能打开");
@@ -1844,8 +1903,10 @@ mod tests {
         while let Some(chunk) = reference.decode_next().expect("symphonia 必须完整解码") {
             reference_samples += chunk.len();
         }
+        let ref_dt = t_ref.elapsed();
         assert!(reference_samples > 0, "symphonia 不应只有空输出");
 
+        let t_own = std::time::Instant::now();
         let mut backend = FlacBackend::open(&MediaSource::from_path(&path)).expect("应能打开");
         let mut samples = 0usize;
         loop {
@@ -1858,7 +1919,64 @@ mod tests {
                 ),
             }
         }
+        let own_dt = t_own.elapsed();
+        println!(
+            "FLAC 全量解码对比：symphonia={ref_dt:?} ({reference_samples} 样本)，自研={own_dt:?} ({samples} 样本)"
+        );
+        assert_eq!(
+            samples, reference_samples,
+            "自研与 symphonia 总样本数应一致"
+        );
         assert!(samples > 0, "真实 FLAC 不应只有空输出");
+    }
+
+    #[test]
+    fn bitreader_buffers_reads_and_fast_unary_matches() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // 构造含跨字节 0 游程和混合位读的序列：
+        // 0b001_00000, 0x00, 0b0000_0001, 0b1010_1100, 再追加 4096 字节 0xAA。
+        let mut data = vec![0b0010_0000u8, 0x00, 0x01, 0b1010_1100];
+        data.extend(std::iter::repeat_n(0xAAu8, 4096));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut br = BitReader::new(
+            CountingCursor {
+                inner: std::io::Cursor::new(data),
+                reads: Arc::clone(&reads),
+            },
+            0,
+        );
+        assert_eq!(br.read_unary().expect("首一元"), 2);
+        assert_eq!(br.read_unary().expect("跨字节一元"), 5 + 8 + 7);
+        assert_eq!(br.read_unary().expect("零个前导0"), 0);
+        assert_eq!(br.read_bits(7).expect("余下7位"), 0b010_1100);
+        for _ in 0..4096 {
+            assert_eq!(br.read_bits(8).expect("缓冲读取"), 0xAA);
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "4 KiB 读取应在单次 64 KiB 缓冲读内完成，不得逐字节系统调用"
+        );
     }
 
     /// 真实高解析流探针（手动）：`TUNEUX_FLAC_PROBE=<路径> cargo test
