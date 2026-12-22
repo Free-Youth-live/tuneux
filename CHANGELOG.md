@@ -2,9 +2,9 @@
 
 本文件记录 tuneux 各版本的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.8.0] - 2026-12-22（筹备中）
+## [0.8.0] - 2026-12-22
 
-> 三款 PC 产品版本号已升至 **0.8.0**（共享 crate 版本、`FFI_ABI=2` 与插件 host ABI v1 不变），为 2026-12-22 节点发布做准备。
+> 三款 PC 产品版本号已升至 **0.8.0**（共享 crate 版本、`FFI_ABI=2` 与插件 host ABI v1 不变），并于 2026-12-22 正式发布。
 
 ### 新增
 
